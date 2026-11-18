@@ -102,7 +102,7 @@ using DEVICE_GPU_SPEC = rlt::hyperlux::device::Specification<rlt::devices::Defau
 using DEVICE_GPU = rlt::devices::DEVICE_FACTORY_CUDA<DEVICE_GPU_SPEC>;
 
 #include "config.h"
-#include "scenes.h"
+#include "../scenes.h"
 #include "loss.h"
 using rlt::resolve_training_scenes;
 using rlt::select_scene;
@@ -444,7 +444,7 @@ int main(int argc, char** argv){
     rlt::init(device_gpu);
     device.logger.verbosity = rlt::devices::logging::Verbosity::warning;
     std::string scene_dataset_name;
-    rlt::hyperlux::datasets::glb::Dataset scene_dataset{{}, resolve_training_scenes(device, argc > 1 ? argv[1] : nullptr, scene_dataset_name)};
+    rlt::hyperlux::datasets::glb::Dataset scene_dataset{{}, resolve_training_scenes<N_TOTAL_SCENES>(device, argc > 1 ? argv[1] : nullptr, scene_dataset_name)};
     std::mt19937 scene_rng(seed);
     std::vector<TI> scene_permutation(N_TOTAL_SCENES);
     std::iota(scene_permutation.begin(), scene_permutation.end(), 0);
