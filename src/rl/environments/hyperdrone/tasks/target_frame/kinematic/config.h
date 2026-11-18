@@ -101,6 +101,9 @@ namespace rl_tools::rl::environments::hyperdrone::tasks::target_frame::kinematic
 #endif
     static constexpr TI CHECKPOINT_INTERVAL = 100;
     static constexpr TI N_EXAMPLES = 8;
+    // --output-videos: every VIDEO_INTERVAL iterations and at the end, a mosaic of all environments over enough consecutive rollouts to span an episode
+    static constexpr TI VIDEO_INTERVAL = 100;
+    static constexpr TI VIDEO_ROLLOUTS = (EPISODE_STEP_LIMIT + ROLLOUT_STEPS - 1) / ROLLOUT_STEPS;
 
     // many small updates per rollout (4 epochs of 32 minibatches) learn the image actor several times faster per sample than few large ones
     static constexpr TI BATCH_SIZE = 512;

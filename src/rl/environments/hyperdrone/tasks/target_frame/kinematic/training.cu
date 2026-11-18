@@ -40,6 +40,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <csignal>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -166,9 +168,63 @@ void save_checkpoint(DEVICE_GPU& device_gpu, DEVICE& device, const PPO_TYPE& ppo
     rlt::free(device, input);
 }
 
-// usage: <procthor_train_200 | hssd_train_125 | scene directory | scene.glb> [seed]
+// one frame per rollout step, one cell per environment (16 per row, so four rows per World): its target frame left of its current frame, as the actor sees them
+static constexpr TI VIDEO_COLUMNS = 16;
+static constexpr TI VIDEO_GAP = 2;
+static constexpr TI VIDEO_CELL_WIDTH = 2 * config::CAM_WIDTH + VIDEO_GAP;
+static constexpr TI VIDEO_CELL_HEIGHT = config::CAM_HEIGHT + VIDEO_GAP;
+static constexpr TI VIDEO_WIDTH = VIDEO_COLUMNS * VIDEO_CELL_WIDTH;
+static constexpr TI VIDEO_HEIGHT = (config::N_ENVIRONMENTS + VIDEO_COLUMNS - 1) / VIDEO_COLUMNS * VIDEO_CELL_HEIGHT;
+template <typename OBSERVATION, typename BLOCK>
+bool write_video_rollout(DEVICE_GPU& device_gpu, DEVICE& device, const DATASET& dataset, BLOCK& block, std::vector<unsigned char>& frame, FILE* pipe){
+    constexpr TI CHANNELS = OBSERVATION::CHANNELS;
+    for(TI step_i = 0; step_i < config::ROLLOUT_STEPS; step_i++){
+        rlt::copy(device_gpu, device, rlt::view_range(device_gpu, dataset.all_observations, step_i * config::N_ENVIRONMENTS, rlt::tensor::ViewSpec<0, config::N_ENVIRONMENTS>{}), block);
+        for(TI env_i = 0; env_i < config::N_ENVIRONMENTS; env_i++){
+            const T* observation = rlt::data(block) + env_i * OBSERVATION::DIM;
+            const TI cell_x = env_i % VIDEO_COLUMNS * VIDEO_CELL_WIDTH;
+            const TI cell_y = env_i / VIDEO_COLUMNS * VIDEO_CELL_HEIGHT;
+            for(TI y = 0; y < config::CAM_HEIGHT; y++){
+                for(TI x = 0; x < config::CAM_WIDTH; x++){
+                    const T* pixel = observation + (y * config::CAM_WIDTH + x) * CHANNELS;
+                    unsigned char* target = frame.data() + ((cell_y + y) * VIDEO_WIDTH + cell_x + x) * 3;
+                    unsigned char* current = target + config::CAM_WIDTH * 3;
+                    for(TI channel_i = 0; channel_i < 3; channel_i++){
+                        target[channel_i] = (unsigned char)(std::clamp(pixel[3 + channel_i], (T)0, (T)1) * 255 + (T)0.5);
+                        current[channel_i] = (unsigned char)(std::clamp(pixel[channel_i], (T)0, (T)1) * 255 + (T)0.5);
+                    }
+                }
+            }
+        }
+        if(std::fwrite(frame.data(), 1, frame.size(), pipe) != frame.size()){
+            return false;
+        }
+    }
+    return true;
+}
+
+// usage: [--output-videos] <procthor_train_200 | hssd_train_125 | scene directory | scene.glb> [seed]
 int main(int argc, char** argv){
-    const TI seed = argc > 2 ? std::atoi(argv[2]) : 0;
+    bool output_videos = false;
+    std::vector<const char*> arguments;
+    for(int argument_i = 1; argument_i < argc; argument_i++){
+        const std::string argument = argv[argument_i];
+        if(argument == "--output-videos"){
+            output_videos = true;
+        }
+        else if(argument.rfind("--", 0) == 0){
+            std::cerr << "Unknown option " << argument << "; usage: [--output-videos] <scenes> [seed]" << std::endl;
+            return 1;
+        }
+        else{
+            arguments.push_back(argv[argument_i]);
+        }
+    }
+    if(output_videos && !config::IMAGE_ACTOR){
+        std::cerr << "--output-videos records the image observations, which the state profile does not render" << std::endl;
+        return 1;
+    }
+    const TI seed = arguments.size() > 1 ? std::atoi(arguments[1]) : 0;
     DEVICE_GPU device_gpu;
     auto& device = device_gpu.rendering;
     rlt::init(device);
@@ -180,7 +236,7 @@ int main(int argc, char** argv){
     };
 
     std::string dataset_name;
-    rlt::hyperlux::datasets::glb::Dataset scenes{{}, rlt::resolve_training_scenes<config::N_TOTAL_SCENES>(device, argc > 1 ? argv[1] : nullptr, dataset_name)};
+    rlt::hyperlux::datasets::glb::Dataset scenes{{}, rlt::resolve_training_scenes<config::N_TOTAL_SCENES>(device, arguments.empty() ? nullptr : arguments[0], dataset_name)};
     rlt::utils::extrack::Config<TI> extrack_config;
     rlt::utils::extrack::Paths extrack_paths;
     extrack_config.name = RL_TOOLS_HYPERDRONE_TARGET_NAME;
@@ -270,7 +326,32 @@ int main(int argc, char** argv){
     std::vector<TI> episode_length(config::N_ENVIRONMENTS, 0);
     TI window_episodes = 0, window_successes = 0;
     std::vector<double> success_rate_curve, level_curve, time_curve;
-    double collect_seconds = 0, train_seconds = 0;
+    double collect_seconds = 0, train_seconds = 0, video_seconds = 0;
+
+    const auto latest_folder = rlt::get_latest_folder(device, extrack_paths);
+    rlt::Tensor<rlt::tensor::Specification<T, TI, rlt::tensor::Shape<TI, config::N_ENVIRONMENTS, ACTOR_OBSERVATION::DIM>>> video_block;
+    std::vector<unsigned char> video_frame;
+    bool recording = output_videos;
+    FILE* video_pipe = nullptr;
+    std::filesystem::path video_path;
+    TI video_step = 0, video_rollouts_left = 0;
+    // a failing encoder disables recording instead of ending the run
+    const auto previous_sigpipe_handler = std::signal(SIGPIPE, SIG_IGN);
+    const auto close_video = [&](){
+        const bool encoded = pclose(video_pipe) == 0;
+        video_pipe = nullptr;
+        if(encoded){
+            rlt::link_latest_artifact(device, latest_folder, video_path, video_path.parent_path(), video_step);
+        }
+        else{
+            std::cerr << "Video recording disabled after FFmpeg failed for " << video_path << std::endl;
+            recording = false;
+        }
+    };
+    if(output_videos){
+        rlt::malloc(device, video_block);
+        video_frame.assign(VIDEO_WIDTH * VIDEO_HEIGHT * 3, 24);
+    }
 
     for(TI iteration = 0; iteration < config::N_ITERATIONS; iteration++){
         if(iteration % config::ROLLOUTS_PER_SCENE_SET == 0){
@@ -291,6 +372,28 @@ int main(int argc, char** argv){
         rlt::estimate_generalized_advantages(device_gpu, dataset, dataset.bootstrap_values, config::PPO_PARAMETERS{});
         cudaDeviceSynchronize();
         collect_seconds += seconds() - phase_start;
+        if constexpr(config::IMAGE_ACTOR){
+            phase_start = seconds();
+            if(recording && video_pipe == nullptr && (iteration % config::VIDEO_INTERVAL == 0 || iteration + config::VIDEO_ROLLOUTS == config::N_ITERATIONS)){
+                video_step = iteration * STEPS_TOTAL;
+                video_path = rlt::get_step_folder(device, extrack_config, extrack_paths, video_step) / "video.mp4";
+                std::filesystem::create_directories(video_path.parent_path());
+                const std::string command = "ffmpeg -y -hide_banner -loglevel warning -f rawvideo -pixel_format rgb24 -video_size " + std::to_string(VIDEO_WIDTH) + "x" + std::to_string(VIDEO_HEIGHT) + " -framerate " + std::to_string(config::CONTROL_RATE) + " -i - -an -c:v libx264 -pix_fmt yuv420p -crf 23 -preset fast -movflags +faststart " + rlt::utils::extrack::detail::shell_quote(video_path.string());
+                video_pipe = popen(command.c_str(), "w");
+                video_rollouts_left = config::VIDEO_ROLLOUTS;
+                if(video_pipe == nullptr){
+                    std::cerr << "Video recording disabled: failed to start FFmpeg for " << video_path << std::endl;
+                    recording = false;
+                }
+            }
+            if(video_pipe != nullptr){
+                const bool written = write_video_rollout<ACTOR_OBSERVATION>(device_gpu, device, dataset, video_block, video_frame, video_pipe);
+                if(!written || --video_rollouts_left == 0){
+                    close_video();
+                }
+            }
+            video_seconds += seconds() - phase_start;
+        }
         phase_start = seconds();
         rlt::train(device_gpu, ppo, dataset, actor_optimizer, critic_optimizer, ppo_buffers, actor_buffers, critic_buffers, rng_gpu);
         rlt::copy(device_gpu, device_gpu, ppo.actor, rollout_actor);
@@ -360,9 +463,14 @@ int main(int argc, char** argv){
         if((iteration + 1) % config::CHECKPOINT_INTERVAL == 0 || iteration + 1 == config::N_ITERATIONS){
             const auto step_folder = rlt::get_step_folder(device, extrack_config, extrack_paths, environment_steps);
             save_checkpoint(device_gpu, device, ppo, dataset, checkpoint_actor, rng, step_folder / "checkpoint.tar");
+            rlt::link_latest_artifact(device, latest_folder, step_folder / "checkpoint.tar", step_folder, environment_steps);
         }
     }
 
+    if(video_pipe != nullptr){
+        close_video();
+    }
+    std::signal(SIGPIPE, previous_sigpipe_handler);
     const double total_seconds = seconds();
     metra::log(metric_prefix + "success_rate", success_rate_curve);
     metra::log(metric_prefix + "level", level_curve);
@@ -371,8 +479,11 @@ int main(int argc, char** argv){
     metra::log(metric_prefix + "final_success_rate", success_rate_curve.back());
     metra::log(metric_prefix + "environment_steps_per_second", (double)(config::N_ITERATIONS * STEPS_TOTAL) / (collect_seconds + train_seconds));
     metra::log(metric_prefix + "wall_seconds", total_seconds);
-    std::cout << "Finished in " << total_seconds << " s (collection " << collect_seconds << " s, training " << train_seconds << " s): level " << level << " of " << config::CURRICULUM_LEVELS - 1 << ", success rate " << success_rate_curve.back() << std::endl;
+    std::cout << "Finished in " << total_seconds << " s (collection " << collect_seconds << " s, training " << train_seconds << " s, videos " << video_seconds << " s): level " << level << " of " << config::CURRICULUM_LEVELS - 1 << ", success rate " << success_rate_curve.back() << std::endl;
 
+    if(output_videos){
+        rlt::free(device, video_block);
+    }
     rlt::free(device, checkpoint_actor);
     rlt::free(device, log_std);
     rlt::free(device, privileged);
