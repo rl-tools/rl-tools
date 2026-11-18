@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="description" content="HyperDrone target frame: fly a drone back to the pose a target image was taken from, the visual control task HyperDrone trains policies on.">
+    <meta name="theme-color" content="#ffffff">
+    <title>Target Frame · HyperDrone</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <main>
+        <header>
+            <a class="back" href="../../">HyperDrone</a>
+            <h1>Target frame</h1>
+            <p class="intro">The target frame was taken from a pose near yours. Fly back to it: match your camera to the target and hold it there. A trained policy sees the same two images and gives the same four commands.</p>
+        </header>
+
+        <div class="toolbar">
+            <label class="selector" for="scene"><span>Scene</span>
+                <select id="scene" disabled></select>
+            </label>
+            <label class="slider" for="max-position"><span>Offset</span>
+                <input id="max-position" type="range" min="0.05" max="0.5" step="0.05" value="0.25">
+                <output id="max-position-value" for="max-position">0.25 m</output>
+            </label>
+            <label class="slider" for="max-yaw"><span>Yaw</span>
+                <input id="max-yaw" type="range" min="0" max="180" step="5" value="30">
+                <output id="max-yaw-value" for="max-yaw">30°</output>
+            </label>
+            <label class="toggle"><input id="overlay" type="checkbox"> Overlay</label>
+            <label class="toggle"><input id="robot-view" type="checkbox"> Robot view</label>
+            <label class="toggle"><input id="assist" type="checkbox"> Assist</label>
+            <button id="next-round" type="button" disabled>Next round</button>
+        </div>
+
+        <section id="views" class="views" aria-label="Camera and target frame">
+            <figure class="view">
+                <figcaption>Camera</figcaption>
+                <div class="frame">
+                    <canvas id="live" width="320" height="200" aria-label="The drone's camera"></canvas>
+                    <canvas id="target-overlay" width="320" height="200" aria-hidden="true"></canvas>
+                    <div id="banner" class="banner" hidden></div>
+                </div>
+            </figure>
+            <figure class="view target-view">
+                <figcaption>Target frame</figcaption>
+                <div class="frame">
+                    <canvas id="target" width="320" height="200" aria-label="The target frame"></canvas>
+                </div>
+            </figure>
+        </section>
+
+        <div class="hud">
+            <span id="round-time">0.0 s</span>
+            <span id="best-time"></span>
+            <span id="assist-readout" hidden></span>
+        </div>
+
+        <div class="touch-controls">
+            <div class="stick-group">
+                <div id="left-stick" class="touch-stick" role="group" aria-label="Left thumbstick: up and down to climb and descend, left and right to turn"><span class="stick-thumb" aria-hidden="true"></span></div>
+                <span class="stick-help">Climb · Turn</span>
+            </div>
+            <div class="stick-group">
+                <div id="right-stick" class="touch-stick" role="group" aria-label="Right thumbstick: up and down to move forward and back, left and right to move sideways"><span class="stick-thumb" aria-hidden="true"></span></div>
+                <span class="stick-help">Move</span>
+            </div>
+        </div>
+
+        <p class="help key-help">W/S forward and back · A/D left and right · E/Q up and down · ←/→ turn · hold Shift for precision · N next round · Gamepad: left stick climbs and turns, right stick moves</p>
+        <div class="status-bar"><span id="status">Loading…</span></div>
+        <progress id="progress" hidden></progress>
+        <p id="error" class="error" hidden></p>
+    </main>
+    <script type="module" src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,62 @@
+:root {
+    color-scheme: light;
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+    color: #202220;
+    background: #fff;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    --muted: #646963;
+    --line: #c7ccc5;
+    --ink: #242b26;
+    --accent: #194fcd;
+    --surface: #f5f6f3;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: 100%; max-width: 1200px; margin: auto; padding: 14px 16px 12px; }
+header { margin-bottom: 12px; }
+h1 { margin: 6px 0; font-size: 22px; }
+.back { color: var(--muted); font: 10px var(--mono); letter-spacing: .07em; text-transform: uppercase; text-decoration: none; }
+.back::before { content: "← "; }
+.back:hover { color: var(--accent); }
+.intro { max-width: 70ch; margin: 0; color: var(--muted); }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 9px 0; border-top: 1px solid var(--ink); border-bottom: 1px solid var(--line); }
+.selector, .slider, .toggle { display: flex; align-items: center; gap: 8px; }
+.selector > span, .slider > span { color: var(--muted); font: 10px var(--mono); letter-spacing: .07em; text-transform: uppercase; }
+.slider output { min-width: 4.5em; font: 11px var(--mono); font-variant-numeric: tabular-nums; }
+#next-round { margin-left: auto; }
+select, button { font: inherit; color: inherit; background: #fff; border: 1px solid #9da59b; border-radius: 0; padding: 4px 8px; min-height: 28px; }
+select:enabled, button:enabled { cursor: pointer; }
+button:hover:enabled, select:hover:enabled { border-color: var(--ink); background-color: var(--surface); }
+button:disabled, select:disabled { opacity: .5; }
+.views { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.views.overlay { grid-template-columns: minmax(0, 1fr); }
+.views.overlay .target-view { display: none; }
+.view { margin: 0; min-width: 0; border: 1px solid var(--line); }
+figcaption { padding: 5px 8px; border-bottom: 1px solid var(--line); color: var(--muted); font: 10px var(--mono); letter-spacing: .07em; text-transform: uppercase; }
+.frame { position: relative; }
+canvas { display: block; width: 100%; height: auto; aspect-ratio: 16 / 10; background: var(--surface); }
+.views.robot canvas { image-rendering: pixelated; }
+#target-overlay { position: absolute; inset: 0; height: 100%; opacity: .5; display: none; pointer-events: none; }
+.views.overlay #target-overlay { display: block; }
+.banner { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 10px 16px; background: rgba(255, 255, 255, .9); border: 1px solid var(--ink); font-size: 16px; text-align: center; }
+.hud { display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 8px 0; font: 12px var(--mono); font-variant-numeric: tabular-nums; }
+#best-time, #assist-readout { color: var(--muted); }
+.help { margin: 4px 0; color: var(--muted); font: 10px var(--mono); }
+.status-bar { min-height: 28px; padding: 7px 0; color: var(--muted); font: 10px/1.4 var(--mono); overflow-wrap: anywhere; }
+progress { display: block; width: 100%; height: 4px; accent-color: var(--accent); }
+.error { color: #a3261b; }
+.touch-controls { display: none; justify-content: space-between; padding: 8px 0; }
+.touch-ui .touch-controls { display: flex; }
+.touch-ui .key-help { display: none; }
+.stick-group { display: flex; flex-direction: column; align-items: center; gap: 6px; user-select: none; -webkit-user-select: none; }
+.stick-help { color: var(--muted); font: 10px var(--mono); }
+.touch-stick { position: relative; width: 124px; height: 124px; border: 1px solid var(--line); border-radius: 50%; background: linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat, linear-gradient(var(--line), var(--line)) center / 100% 1px no-repeat, var(--surface); touch-action: none; -webkit-touch-callout: none; }
+.stick-thumb { position: absolute; left: 50%; top: 50%; width: 42px; height: 42px; border: 1px solid var(--accent); border-radius: 50%; background: #e8eefc; pointer-events: none; transform: translate(calc(-50% + var(--stick-x, 0px)), calc(-50% + var(--stick-y, 0px))); }
+.touch-ui button, .touch-ui select { min-height: 44px; }
+[hidden] { display: none !important; }
+@media (max-width: 640px) {
+    .views { grid-template-columns: minmax(0, 1fr); }
+    #next-round { margin-left: 0; }
+}

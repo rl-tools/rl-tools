@@ -31,6 +31,7 @@ Test targets follow the pattern `test_nn_layers_<layer>_cuda` / `test_nn_layers_
 - Generic (CPU) operations: `include/rl_tools/nn/layers/<layer_name>/operations_generic.h`
 - CUDA operations: `include/rl_tools/nn/layers/<layer_name>/operations_cuda.h`
 - Tests: `tests/src/nn/layers/<layer_name>/cuda/`
+- HyperDrone task web apps: the page, its WASM entry point (`<task>_web.cpp`) and `build.sh` live together in `static/hyperdrone/tasks/<task>/`; bundles are written to `static/hyperdrone/blob/tasks/<task>/` (the blob repository)
 
 ## Type Policy System
 
