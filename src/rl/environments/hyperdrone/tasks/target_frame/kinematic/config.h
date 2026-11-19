@@ -97,10 +97,12 @@ namespace rl_tools::rl::environments::hyperdrone::tasks::target_frame::kinematic
 #ifdef RL_TOOLS_HYPERDRONE_KINEMATIC_STATE
     static constexpr TI N_ITERATIONS = 150;
 #else
-    static constexpr TI N_ITERATIONS = 400;
+    static constexpr TI N_ITERATIONS = 500;
 #endif
     static constexpr TI CHECKPOINT_INTERVAL = 100;
     static constexpr TI N_EXAMPLES = 8;
+    // after training, the mean actions fly EVALUATION_ROLLOUTS rollouts from the last level's starts on every scene set
+    static constexpr TI EVALUATION_ROLLOUTS = 8;
     // --output-videos: every VIDEO_INTERVAL iterations and at the end, a mosaic of all environments over enough consecutive rollouts to span an episode
     static constexpr TI VIDEO_INTERVAL = 100;
     static constexpr TI VIDEO_ROLLOUTS = (EPISODE_STEP_LIMIT + ROLLOUT_STEPS - 1) / ROLLOUT_STEPS;
@@ -112,7 +114,7 @@ namespace rl_tools::rl::environments::hyperdrone::tasks::target_frame::kinematic
     static constexpr TI ACTOR_HIDDEN_DIM = 64;
     static constexpr TI CRITIC_HIDDEN_DIM = 64;
     struct ADAM_PARAMETERS: nn::optimizers::adam::DEFAULT_PARAMETERS_TENSORFLOW<TYPE_POLICY>{
-        static constexpr T ALPHA = 3e-4;
+        static constexpr T ALPHA = 3e-4; // decays linearly to zero over the run: at a constant rate the image actor's precision plateaus
     };
     struct PPO_PARAMETERS: rl::algorithms::ppo::DefaultParameters<TYPE_POLICY, TI, BATCH_SIZE>{
         static constexpr TI N_EPOCHS = 4;

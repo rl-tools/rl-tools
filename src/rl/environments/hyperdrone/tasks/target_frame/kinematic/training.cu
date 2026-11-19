@@ -38,6 +38,8 @@
 #include <rl_tools/nn_models/mlp_unconditional_stddev/persist.h>
 #include <rl_tools/nn_models/sequential/persist.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -123,6 +125,16 @@ using DATASET_SPEC = on_policy_runner::DatasetSpecification<RUNNER_SPEC, config:
 using DATASET = on_policy_runner::Dataset<DATASET_SPEC>;
 static constexpr TI STEPS_TOTAL = DATASET_SPEC::STEPS_TOTAL;
 static constexpr TI PRIVILEGED_DIM = ENVIRONMENT::ObservationPrivileged::DIM;
+
+// a privileged observation row starts with the position relative to the target, then the row-major rotation matrix
+template <typename PRIVILEGED>
+T target_distance(const PRIVILEGED& privileged, TI row){
+    return std::sqrt(rlt::get(privileged, row, 0) * rlt::get(privileged, row, 0) + rlt::get(privileged, row, 1) * rlt::get(privileged, row, 1) + rlt::get(privileged, row, 2) * rlt::get(privileged, row, 2));
+}
+template <typename PRIVILEGED>
+T target_yaw(const PRIVILEGED& privileged, TI row){
+    return std::atan2(rlt::get(privileged, row, 6), rlt::get(privileged, row, 3));
+}
 
 // the curriculum level's start offsets, written into every World's drone table so new episodes draw from them
 template <typename NOMINAL>
@@ -287,7 +299,6 @@ int main(int argc, char** argv){
     rlt::reset_optimizer_state(device_gpu, actor_optimizer, ppo.actor);
     rlt::reset_optimizer_state(device_gpu, critic_optimizer, ppo.critic);
     rlt::free(device, ppo_cpu);
-    rlt::free(device, actor_optimizer_cpu);
     rlt::free(device, critic_optimizer_cpu);
 
     PPO_BUFFERS ppo_buffers;
@@ -354,6 +365,10 @@ int main(int argc, char** argv){
     }
 
     for(TI iteration = 0; iteration < config::N_ITERATIONS; iteration++){
+        // both GPU optimizers take the decaying learning rate from the host copy of their shared Adam parameters
+        rlt::get_ref(device, actor_optimizer_cpu.parameters, (TI)0).alpha = config::ADAM_PARAMETERS::ALPHA * (T)(config::N_ITERATIONS - iteration) / (T)config::N_ITERATIONS;
+        rlt::copy(device, device_gpu, actor_optimizer_cpu.parameters, actor_optimizer.parameters);
+        rlt::copy(device, device_gpu, actor_optimizer_cpu.parameters, critic_optimizer.parameters);
         if(iteration % config::ROLLOUTS_PER_SCENE_SET == 0){
             if(iteration == 0){
                 rlt::init(device_gpu, runner, env, rng_gpu);
@@ -413,8 +428,8 @@ int main(int argc, char** argv){
             episode_length[env_i]++;
             if(rlt::get(truncated, row, 0) > (T)0.5){
                 const bool episode_terminated = rlt::get(terminated, row, 0) > (T)0.5;
-                const T distance = std::sqrt(rlt::get(privileged, row, 0) * rlt::get(privileged, row, 0) + rlt::get(privileged, row, 1) * rlt::get(privileged, row, 1) + rlt::get(privileged, row, 2) * rlt::get(privileged, row, 2));
-                const T yaw = std::abs(std::atan2(rlt::get(privileged, row, 6), rlt::get(privileged, row, 3)));
+                const T distance = target_distance(privileged, row);
+                const T yaw = std::abs(target_yaw(privileged, row));
                 episodes++;
                 terminations += episode_terminated;
                 successes += !episode_terminated && distance < config::SUCCESS_DISTANCE && yaw < config::SUCCESS_YAW;
@@ -471,12 +486,67 @@ int main(int argc, char** argv){
         close_video();
     }
     std::signal(SIGPIPE, previous_sigpipe_handler);
+
+    // evaluation: the mean actions (the rollout copy's standard deviation is collapsed) from the last level's starts on every scene set, one evaluation.jsonl row per episode
+    apply_level(device_gpu, device, env, nominal, config::CURRICULUM_LEVELS - 1);
+    rlt::set_all(device_gpu, rlt::get_last_layer(rollout_actor).log_std.parameters, (T)-20);
+    std::ofstream evaluation(extrack_paths.seed / "evaluation.jsonl");
+    constexpr TI DISTANCE_BINS = 9;
+    constexpr T DISTANCE_BIN_WIDTH = 0.1;
+    TI evaluation_episodes[DISTANCE_BINS] = {}, evaluation_successes[DISTANCE_BINS] = {};
+    for(TI set_i = 0; set_i < config::N_TOTAL_SCENES / config::N_ACTIVE_SCENES; set_i++){
+        for(TI world_i = 0; world_i < config::N_ACTIVE_SCENES; world_i++){
+            rlt::rotate_scene(device_gpu, env.worlds[world_i]);
+        }
+        rlt::reset(device_gpu, runner, env, rng_gpu);
+        std::vector<bool> episode_start(config::N_ENVIRONMENTS, true);
+        std::vector<std::array<T, 4>> start(config::N_ENVIRONMENTS);
+        for(TI rollout_i = 0; rollout_i < config::EVALUATION_ROLLOUTS; rollout_i++){
+            rlt::collect(device_gpu, dataset, runner, runner_buffer, env, rollout_actor, rollout_actor_buffers, ppo.critic, value_state, value_buffer, rng_gpu, typename PPO_SPEC::COLLECTION_MODE{});
+            rlt::copy(device_gpu, device, dataset.terminated, terminated);
+            rlt::copy(device_gpu, device, dataset.truncated, truncated);
+            rlt::copy(device_gpu, device, rlt::matrix_view(device_gpu, dataset.all_observations_privileged), privileged);
+            for(TI row = 0; row < STEPS_TOTAL; row++){
+                const TI env_i = row % config::N_ENVIRONMENTS;
+                if(episode_start[env_i]){
+                    start[env_i] = {rlt::get(privileged, row, 0), rlt::get(privileged, row, 1), rlt::get(privileged, row, 2), target_yaw(privileged, row)};
+                    episode_start[env_i] = false;
+                }
+                if(rlt::get(truncated, row, 0) > (T)0.5){
+                    const bool episode_terminated = rlt::get(terminated, row, 0) > (T)0.5;
+                    const T distance = target_distance(privileged, row);
+                    const T yaw = target_yaw(privileged, row);
+                    const bool success = !episode_terminated && distance < config::SUCCESS_DISTANCE && std::abs(yaw) < config::SUCCESS_YAW;
+                    const auto& [x, y, z, start_yaw] = start[env_i];
+                    const TI bin = std::min((TI)(std::sqrt(x * x + y * y + z * z) / DISTANCE_BIN_WIDTH), DISTANCE_BINS - 1);
+                    evaluation_episodes[bin]++;
+                    evaluation_successes[bin] += success;
+                    evaluation << "{\"x\": " << x << ", \"y\": " << y << ", \"z\": " << z << ", \"yaw\": " << start_yaw << ", \"success\": " << success << ", \"terminated\": " << episode_terminated << ", \"final_distance\": " << distance << ", \"final_yaw\": " << yaw << "}\n";
+                    episode_start[env_i] = true;
+                }
+            }
+        }
+    }
+    TI evaluation_total = 0, evaluation_total_successes = 0;
+    std::vector<double> evaluation_curve;
+    std::ostringstream evaluation_bins;
+    for(TI bin_i = 0; bin_i < DISTANCE_BINS; bin_i++){
+        evaluation_total += evaluation_episodes[bin_i];
+        evaluation_total_successes += evaluation_successes[bin_i];
+        evaluation_curve.push_back(evaluation_episodes[bin_i] > 0 ? (double)evaluation_successes[bin_i] / evaluation_episodes[bin_i] : -1);
+        evaluation_bins << std::fixed << std::setprecision(1) << " " << bin_i * DISTANCE_BIN_WIDTH << "-" << (bin_i + 1) * DISTANCE_BIN_WIDTH << " m: " << std::setprecision(2) << evaluation_curve.back() << " (" << evaluation_episodes[bin_i] << ")";
+    }
+    const double evaluation_success_rate = (double)evaluation_total_successes / evaluation_total;
+    metrics << "{\"evaluation_episodes\": " << evaluation_total << ", \"evaluation_success_rate\": " << evaluation_success_rate << ", \"evaluation_success_rate_by_start_distance\": " << nlohmann::json(evaluation_curve).dump() << "}" << std::endl;
+    std::cout << "Evaluation from the last level's starts: success " << evaluation_success_rate << " over " << evaluation_total << " episodes; by start distance:" << evaluation_bins.str() << std::endl;
     const double total_seconds = seconds();
     metra::log(metric_prefix + "success_rate", success_rate_curve);
     metra::log(metric_prefix + "level", level_curve);
     metra::log(metric_prefix + "seconds", time_curve);
     metra::log(metric_prefix + "final_level", (double)level);
     metra::log(metric_prefix + "final_success_rate", success_rate_curve.back());
+    metra::log(metric_prefix + "evaluation_success_rate", evaluation_success_rate);
+    metra::log(metric_prefix + "evaluation_success_rate_by_start_distance", evaluation_curve);
     metra::log(metric_prefix + "environment_steps_per_second", (double)(config::N_ITERATIONS * STEPS_TOTAL) / (collect_seconds + train_seconds));
     metra::log(metric_prefix + "wall_seconds", total_seconds);
     std::cout << "Finished in " << total_seconds << " s (collection " << collect_seconds << " s, training " << train_seconds << " s, videos " << video_seconds << " s): level " << level << " of " << config::CURRICULUM_LEVELS - 1 << ", success rate " << success_rate_curve.back() << std::endl;
@@ -502,6 +572,7 @@ int main(int argc, char** argv){
     rlt::free(device_gpu, ppo_buffers);
     rlt::free(device_gpu, critic_optimizer);
     rlt::free(device_gpu, actor_optimizer);
+    rlt::free(device, actor_optimizer_cpu);
     rlt::free(device_gpu, ppo);
     rlt::free(device_gpu, rng_gpu);
     rlt::free(device, rng);
