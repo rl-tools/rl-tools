@@ -148,6 +148,30 @@ void apply_level(DEVICE_GPU& device_gpu, DEVICE& device, ENVIRONMENT& env, NOMIN
     }
 }
 
+// smoothness: each reward with both neighbors in its episode and rollout (rows [step, environment]) loses weight (|μ_t - m_t|² + 2 (a_t - μ_t)·(μ_t - m_t)), μ the rollout's mean commands, a the sampled ones and m_t the midpoint of the neighbors' means. Its expectation over the exploration noise is |μ_t - m_t|², so it penalizes alternating mean commands but not constant accelerations, and unlike a |a_t - a_t-1|² reward it does not tax the noise, whose tax collapses σ and stalls the curriculum
+template <typename ACTIONS, typename SCALARS>
+void smooth_rewards(DEVICE_GPU& device_gpu, DEVICE& device, DATASET& dataset, ACTIONS& actions, ACTIONS& means, SCALARS& rewards, SCALARS& truncated, T weight){
+    constexpr TI N = config::N_ENVIRONMENTS;
+    rlt::copy(device_gpu, device, dataset.actions, actions);
+    rlt::copy(device_gpu, device, dataset.actions_mean, means);
+    rlt::copy(device_gpu, device, dataset.rewards, rewards);
+    rlt::copy(device_gpu, device, dataset.truncated, truncated);
+    for(TI row = N; row + N < STEPS_TOTAL; row++){
+        if(rlt::get(truncated, row - N, 0) > (T)0.5 || rlt::get(truncated, row, 0) > (T)0.5){
+            continue;
+        }
+        T penalty = 0;
+        for(TI action_i = 0; action_i < ACTION_DIM; action_i++){
+            const T mean = rlt::get(means, row, action_i);
+            const T deviation = mean - (rlt::get(means, row - N, action_i) + rlt::get(means, row + N, action_i)) / 2;
+            const T noise = rlt::get(actions, row, action_i) - mean;
+            penalty += deviation * deviation + 2 * noise * deviation;
+        }
+        rlt::set(rewards, row, 0, rlt::get(rewards, row, 0) - weight * penalty);
+    }
+    rlt::copy(device, device_gpu, rewards, dataset.rewards);
+}
+
 void save_checkpoint(DEVICE_GPU& device_gpu, DEVICE& device, const PPO_TYPE& ppo, const DATASET& dataset, CHECKPOINT_ACTOR_TYPE& actor, RNG& rng, const std::filesystem::path& path){
     using EXAMPLE_INPUT_SHAPE = INPUT_SHAPE<ACTOR_OBSERVATION, config::N_EXAMPLES>;
     rlt::Tensor<rlt::tensor::Specification<T, TI, rlt::tensor::Shape<TI, config::N_EXAMPLES, ACTOR_OBSERVATION::DIM>>> input;
@@ -333,6 +357,9 @@ int main(int argc, char** argv){
     rlt::malloc(device, truncated);
     rlt::malloc(device, privileged);
     rlt::malloc(device, log_std);
+    rlt::Matrix<rlt::matrix::Specification<T, TI, STEPS_TOTAL, ACTION_DIM>> actions, actions_mean;
+    rlt::malloc(device, actions);
+    rlt::malloc(device, actions_mean);
     std::vector<T> episode_return(config::N_ENVIRONMENTS, 0);
     std::vector<TI> episode_length(config::N_ENVIRONMENTS, 0);
     TI window_episodes = 0, window_successes = 0;
@@ -356,6 +383,18 @@ int main(int argc, char** argv){
         }
         else{
             std::cerr << "Video recording disabled after FFmpeg failed for " << video_path << std::endl;
+            recording = false;
+        }
+    };
+    const auto open_video = [&](const std::filesystem::path& path, TI step){
+        video_path = path;
+        video_step = step;
+        std::filesystem::create_directories(video_path.parent_path());
+        const std::string command = "ffmpeg -y -hide_banner -loglevel warning -f rawvideo -pixel_format rgb24 -video_size " + std::to_string(VIDEO_WIDTH) + "x" + std::to_string(VIDEO_HEIGHT) + " -framerate " + std::to_string(config::CONTROL_RATE) + " -i - -an -c:v libx264 -pix_fmt yuv420p -crf 23 -preset fast -movflags +faststart " + rlt::utils::extrack::detail::shell_quote(video_path.string());
+        video_pipe = popen(command.c_str(), "w");
+        video_rollouts_left = config::VIDEO_ROLLOUTS;
+        if(video_pipe == nullptr){
+            std::cerr << "Video recording disabled: failed to start FFmpeg for " << video_path << std::endl;
             recording = false;
         }
     };
@@ -384,22 +423,15 @@ int main(int argc, char** argv){
         }
         auto phase_start = seconds();
         rlt::collect(device_gpu, dataset, runner, runner_buffer, env, rollout_actor, rollout_actor_buffers, ppo.critic, value_state, value_buffer, rng_gpu, typename PPO_SPEC::COLLECTION_MODE{});
+        // the weight rises late, after the curriculum's first levels: at the late weight from the start the curriculum stalls
+        smooth_rewards(device_gpu, device, dataset, actions, actions_mean, rewards, truncated, config::SMOOTHNESS_WEIGHT_FIRST + std::clamp(((T)iteration / (T)config::N_ITERATIONS - config::SMOOTHNESS_RAMP_START) / (config::SMOOTHNESS_RAMP_END - config::SMOOTHNESS_RAMP_START), (T)0, (T)1) * (config::SMOOTHNESS_WEIGHT_LAST - config::SMOOTHNESS_WEIGHT_FIRST));
         rlt::estimate_generalized_advantages(device_gpu, dataset, dataset.bootstrap_values, config::PPO_PARAMETERS{});
         cudaDeviceSynchronize();
         collect_seconds += seconds() - phase_start;
         if constexpr(config::IMAGE_ACTOR){
             phase_start = seconds();
             if(recording && video_pipe == nullptr && (iteration % config::VIDEO_INTERVAL == 0 || iteration + config::VIDEO_ROLLOUTS == config::N_ITERATIONS)){
-                video_step = iteration * STEPS_TOTAL;
-                video_path = rlt::get_step_folder(device, extrack_config, extrack_paths, video_step) / "video.mp4";
-                std::filesystem::create_directories(video_path.parent_path());
-                const std::string command = "ffmpeg -y -hide_banner -loglevel warning -f rawvideo -pixel_format rgb24 -video_size " + std::to_string(VIDEO_WIDTH) + "x" + std::to_string(VIDEO_HEIGHT) + " -framerate " + std::to_string(config::CONTROL_RATE) + " -i - -an -c:v libx264 -pix_fmt yuv420p -crf 23 -preset fast -movflags +faststart " + rlt::utils::extrack::detail::shell_quote(video_path.string());
-                video_pipe = popen(command.c_str(), "w");
-                video_rollouts_left = config::VIDEO_ROLLOUTS;
-                if(video_pipe == nullptr){
-                    std::cerr << "Video recording disabled: failed to start FFmpeg for " << video_path << std::endl;
-                    recording = false;
-                }
+                open_video(rlt::get_step_folder(device, extrack_config, extrack_paths, iteration * STEPS_TOTAL) / "video.mp4", iteration * STEPS_TOTAL);
             }
             if(video_pipe != nullptr){
                 const bool written = write_video_rollout<ACTOR_OBSERVATION>(device_gpu, device, dataset, video_block, video_frame, video_pipe);
@@ -411,6 +443,15 @@ int main(int argc, char** argv){
         }
         phase_start = seconds();
         rlt::train(device_gpu, ppo, dataset, actor_optimizer, critic_optimizer, ppo_buffers, actor_buffers, critic_buffers, rng_gpu);
+        // the smoothness reward moves each step's mean command only through PPO's clipped ratio, by about EPSILON_CLIP σ per update: below the floor its corrections stall and cost success
+        {
+            auto log_std_parameters = rlt::matrix_view(device_gpu, rlt::get_last_layer(ppo.actor).log_std.parameters);
+            rlt::copy(device_gpu, device, log_std_parameters, log_std);
+            for(TI action_i = 0; action_i < ACTION_DIM; action_i++){
+                rlt::set(log_std, 0, action_i, std::max(rlt::get(log_std, 0, action_i), (T)std::log(config::MIN_ACTION_STD)));
+            }
+            rlt::copy(device, device_gpu, log_std, log_std_parameters);
+        }
         rlt::copy(device_gpu, device_gpu, ppo.actor, rollout_actor);
         cudaDeviceSynchronize();
         train_seconds += seconds() - phase_start;
@@ -485,15 +526,19 @@ int main(int argc, char** argv){
     if(video_pipe != nullptr){
         close_video();
     }
-    std::signal(SIGPIPE, previous_sigpipe_handler);
 
-    // evaluation: the mean actions (the rollout copy's standard deviation is collapsed) from the last level's starts on every scene set, one evaluation.jsonl row per episode
+    // evaluation: the mean actions (the rollout copy's standard deviation is collapsed) from the last level's starts on every scene set, one evaluation.jsonl row per episode; with --output-videos, the first episode of the first scene set goes to evaluation.mp4 next to the last checkpoint
     apply_level(device_gpu, device, env, nominal, config::CURRICULUM_LEVELS - 1);
     rlt::set_all(device_gpu, rlt::get_last_layer(rollout_actor).log_std.parameters, (T)-20);
     std::ofstream evaluation(extrack_paths.seed / "evaluation.jsonl");
     constexpr TI DISTANCE_BINS = 9;
     constexpr T DISTANCE_BIN_WIDTH = 0.1;
     TI evaluation_episodes[DISTANCE_BINS] = {}, evaluation_successes[DISTANCE_BINS] = {};
+    // oscillation: the RMS second difference of the clamped command (normalized by the kinematic limits), which a step-to-step alternation doubles and a constant acceleration leaves at zero
+    rlt::Matrix<rlt::matrix::Specification<T, TI, STEPS_TOTAL, ACTION_DIM>> commands;
+    rlt::malloc(device, commands);
+    T oscillation_sum = 0;
+    TI oscillation_steps = 0;
     for(TI set_i = 0; set_i < config::N_TOTAL_SCENES / config::N_ACTIVE_SCENES; set_i++){
         for(TI world_i = 0; world_i < config::N_ACTIVE_SCENES; world_i++){
             rlt::rotate_scene(device_gpu, env.worlds[world_i]);
@@ -501,17 +546,44 @@ int main(int argc, char** argv){
         rlt::reset(device_gpu, runner, env, rng_gpu);
         std::vector<bool> episode_start(config::N_ENVIRONMENTS, true);
         std::vector<std::array<T, 4>> start(config::N_ENVIRONMENTS);
+        std::vector<std::array<T, ACTION_DIM>> previous_command(config::N_ENVIRONMENTS), before_previous_command(config::N_ENVIRONMENTS);
+        std::vector<T> episode_oscillation(config::N_ENVIRONMENTS);
+        std::vector<TI> episode_steps(config::N_ENVIRONMENTS);
         for(TI rollout_i = 0; rollout_i < config::EVALUATION_ROLLOUTS; rollout_i++){
             rlt::collect(device_gpu, dataset, runner, runner_buffer, env, rollout_actor, rollout_actor_buffers, ppo.critic, value_state, value_buffer, rng_gpu, typename PPO_SPEC::COLLECTION_MODE{});
             rlt::copy(device_gpu, device, dataset.terminated, terminated);
             rlt::copy(device_gpu, device, dataset.truncated, truncated);
             rlt::copy(device_gpu, device, rlt::matrix_view(device_gpu, dataset.all_observations_privileged), privileged);
+            rlt::copy(device_gpu, device, dataset.actions, commands);
+            if constexpr(config::IMAGE_ACTOR){
+                if(recording && set_i == 0 && rollout_i == 0){
+                    open_video(rlt::get_step_folder(device, extrack_config, extrack_paths, config::N_ITERATIONS * STEPS_TOTAL) / "evaluation.mp4", config::N_ITERATIONS * STEPS_TOTAL);
+                }
+                if(video_pipe != nullptr){
+                    const bool written = write_video_rollout<ACTOR_OBSERVATION>(device_gpu, device, dataset, video_block, video_frame, video_pipe);
+                    if(!written || --video_rollouts_left == 0){
+                        close_video();
+                    }
+                }
+            }
             for(TI row = 0; row < STEPS_TOTAL; row++){
                 const TI env_i = row % config::N_ENVIRONMENTS;
                 if(episode_start[env_i]){
                     start[env_i] = {rlt::get(privileged, row, 0), rlt::get(privileged, row, 1), rlt::get(privileged, row, 2), target_yaw(privileged, row)};
+                    previous_command[env_i] = {};
+                    before_previous_command[env_i] = {};
+                    episode_oscillation[env_i] = 0;
+                    episode_steps[env_i] = 0;
                     episode_start[env_i] = false;
                 }
+                for(TI action_i = 0; action_i < ACTION_DIM; action_i++){
+                    const T command = std::clamp(rlt::get(commands, row, action_i), (T)-1, (T)1);
+                    const T second_difference = command - 2 * previous_command[env_i][action_i] + before_previous_command[env_i][action_i];
+                    episode_oscillation[env_i] += second_difference * second_difference;
+                    before_previous_command[env_i][action_i] = previous_command[env_i][action_i];
+                    previous_command[env_i][action_i] = command;
+                }
+                episode_steps[env_i]++;
                 if(rlt::get(truncated, row, 0) > (T)0.5){
                     const bool episode_terminated = rlt::get(terminated, row, 0) > (T)0.5;
                     const T distance = target_distance(privileged, row);
@@ -521,12 +593,17 @@ int main(int argc, char** argv){
                     const TI bin = std::min((TI)(std::sqrt(x * x + y * y + z * z) / DISTANCE_BIN_WIDTH), DISTANCE_BINS - 1);
                     evaluation_episodes[bin]++;
                     evaluation_successes[bin] += success;
-                    evaluation << "{\"x\": " << x << ", \"y\": " << y << ", \"z\": " << z << ", \"yaw\": " << start_yaw << ", \"success\": " << success << ", \"terminated\": " << episode_terminated << ", \"final_distance\": " << distance << ", \"final_yaw\": " << yaw << "}\n";
+                    oscillation_sum += episode_oscillation[env_i];
+                    oscillation_steps += episode_steps[env_i];
+                    evaluation << "{\"x\": " << x << ", \"y\": " << y << ", \"z\": " << z << ", \"yaw\": " << start_yaw << ", \"success\": " << success << ", \"terminated\": " << episode_terminated << ", \"final_distance\": " << distance << ", \"final_yaw\": " << yaw << ", \"oscillation\": " << std::sqrt(episode_oscillation[env_i] / episode_steps[env_i]) << "}\n";
                     episode_start[env_i] = true;
                 }
             }
         }
     }
+    rlt::free(device, commands);
+    std::signal(SIGPIPE, previous_sigpipe_handler);
+    const double evaluation_oscillation = std::sqrt(oscillation_sum / oscillation_steps);
     TI evaluation_total = 0, evaluation_total_successes = 0;
     std::vector<double> evaluation_curve;
     std::ostringstream evaluation_bins;
@@ -537,8 +614,8 @@ int main(int argc, char** argv){
         evaluation_bins << std::fixed << std::setprecision(1) << " " << bin_i * DISTANCE_BIN_WIDTH << "-" << (bin_i + 1) * DISTANCE_BIN_WIDTH << " m: " << std::setprecision(2) << evaluation_curve.back() << " (" << evaluation_episodes[bin_i] << ")";
     }
     const double evaluation_success_rate = (double)evaluation_total_successes / evaluation_total;
-    metrics << "{\"evaluation_episodes\": " << evaluation_total << ", \"evaluation_success_rate\": " << evaluation_success_rate << ", \"evaluation_success_rate_by_start_distance\": " << nlohmann::json(evaluation_curve).dump() << "}" << std::endl;
-    std::cout << "Evaluation from the last level's starts: success " << evaluation_success_rate << " over " << evaluation_total << " episodes; by start distance:" << evaluation_bins.str() << std::endl;
+    metrics << "{\"evaluation_episodes\": " << evaluation_total << ", \"evaluation_success_rate\": " << evaluation_success_rate << ", \"evaluation_success_rate_by_start_distance\": " << nlohmann::json(evaluation_curve).dump() << ", \"evaluation_oscillation\": " << evaluation_oscillation << "}" << std::endl;
+    std::cout << "Evaluation from the last level's starts: success " << evaluation_success_rate << " over " << evaluation_total << " episodes, oscillation " << evaluation_oscillation << "; by start distance:" << evaluation_bins.str() << std::endl;
     const double total_seconds = seconds();
     metra::log(metric_prefix + "success_rate", success_rate_curve);
     metra::log(metric_prefix + "level", level_curve);
@@ -547,6 +624,7 @@ int main(int argc, char** argv){
     metra::log(metric_prefix + "final_success_rate", success_rate_curve.back());
     metra::log(metric_prefix + "evaluation_success_rate", evaluation_success_rate);
     metra::log(metric_prefix + "evaluation_success_rate_by_start_distance", evaluation_curve);
+    metra::log(metric_prefix + "evaluation_oscillation", evaluation_oscillation);
     metra::log(metric_prefix + "environment_steps_per_second", (double)(config::N_ITERATIONS * STEPS_TOTAL) / (collect_seconds + train_seconds));
     metra::log(metric_prefix + "wall_seconds", total_seconds);
     std::cout << "Finished in " << total_seconds << " s (collection " << collect_seconds << " s, training " << train_seconds << " s, videos " << video_seconds << " s): level " << level << " of " << config::CURRICULUM_LEVELS - 1 << ", success rate " << success_rate_curve.back() << std::endl;
@@ -555,6 +633,8 @@ int main(int argc, char** argv){
         rlt::free(device, video_block);
     }
     rlt::free(device, checkpoint_actor);
+    rlt::free(device, actions_mean);
+    rlt::free(device, actions);
     rlt::free(device, log_std);
     rlt::free(device, privileged);
     rlt::free(device, truncated);

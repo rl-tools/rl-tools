@@ -30,7 +30,7 @@ namespace rl_tools::rl::environments::hyperdrone::tasks::target_frame::kinematic
     static constexpr T MAX_POSITION_OFFSET_LAST = 0.5; // stays within the 1 m clearance around the target
     static constexpr T MAX_YAW_OFFSET_FIRST = 15.0 / 180.0 * math::PI<T>;
     static constexpr T MAX_YAW_OFFSET_LAST = 45.0 / 180.0 * math::PI<T>; // the target keeps sharing at least ~35° of the 80° view
-    static constexpr T CURRICULUM_THRESHOLD = 0.8;
+    static constexpr T CURRICULUM_THRESHOLD = 0.75; // the smoothness term lowers the success under exploration noise, at 0.8 the curriculum stalls a level earlier
     static constexpr TI CURRICULUM_WINDOW = 512;
 
     using REWARD_FUNCTION = l2f::parameters::reward_functions::Squared<T>;
@@ -51,6 +51,12 @@ namespace rl_tools::rl::environments::hyperdrone::tasks::target_frame::kinematic
         {0.05, 0.05, 0.05, 0.05}, // d_action
         0.0    // position_error_integral
     };
+    // smoothness (see smooth_rewards in training.cu): without it the mean command dithers near the control rate to hold the target. The weight ramps linearly from FIRST to LAST between these fractions of the run
+    static constexpr T SMOOTHNESS_WEIGHT_FIRST = 10;
+    static constexpr T SMOOTHNESS_WEIGHT_LAST = 30;
+    static constexpr T SMOOTHNESS_RAMP_START = 0.3;
+    static constexpr T SMOOTHNESS_RAMP_END = 0.6;
+    static constexpr T MIN_ACTION_STD = 0.08; // the trainer clamps the actor's exploration noise from below, see training.cu
 
     struct DynamicsStaticParameters{
         static constexpr TI EPISODE_STEP_LIMIT = kinematic::EPISODE_STEP_LIMIT;
