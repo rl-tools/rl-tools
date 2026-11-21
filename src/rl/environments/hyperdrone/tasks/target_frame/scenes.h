@@ -1,25 +1,31 @@
 #pragma once
 
+#include <algorithm>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
 namespace rl_tools{
-    template<typename DATASET, typename DEVICE>
+    template<typename DATASET, auto N_SCENES, typename DEVICE>
     auto select_catalog_scenes(DEVICE& device, std::string& dataset_name){
-        using namespace rl::environments::hyperdrone::tasks::target_frame::on_policy;
-        utils::assert_exit(device, N_TOTAL_SCENES <= DATASET::NUM_SCENES, "the scene catalog has fewer scenes than N_TOTAL_SCENES");
+        utils::assert_exit(device, N_SCENES <= DATASET::NUM_SCENES, "the scene catalog has fewer scenes than requested");
         typename DATASET::Corpus corpus;
         enumerate(device, DATASET{}, corpus);
         dataset_name = DATASET::NAME;
-        std::cout << "Selected first " << N_TOTAL_SCENES << " scenes from " << DATASET::NAME << std::endl;
-        return std::vector<std::string>(corpus.references.begin(), corpus.references.begin() + N_TOTAL_SCENES);
+        std::cout << "Selected first " << N_SCENES << " scenes from " << DATASET::NAME << std::endl;
+        return std::vector<std::string>(corpus.references.begin(), corpus.references.begin() + N_SCENES);
     }
 
-    template<typename DEVICE>
+    // the first N_SCENES scenes of a catalog (procthor_train_200 by default, or hssd_train_125), of a directory of GLBs in numeric order, or one GLB replicated
+    template<auto N_SCENES, typename DEVICE>
     auto resolve_training_scenes(DEVICE& device, const char* scene_arg, std::string& dataset_name){
-        using namespace rl::environments::hyperdrone::tasks::target_frame::on_policy;
+        using TI = decltype(N_SCENES);
         std::vector<std::string> scene_paths;
         if(scene_arg == nullptr || std::string(scene_arg) == hyperlux::datasets::procthor::Train200::NAME){
-            scene_paths = select_catalog_scenes<hyperlux::datasets::procthor::Train200>(device, dataset_name);
+            scene_paths = select_catalog_scenes<hyperlux::datasets::procthor::Train200, N_SCENES>(device, dataset_name);
         } else if(std::string(scene_arg) == hyperlux::datasets::hssd::Train125::NAME){
-            scene_paths = select_catalog_scenes<hyperlux::datasets::hssd::Train125>(device, dataset_name);
+            scene_paths = select_catalog_scenes<hyperlux::datasets::hssd::Train125, N_SCENES>(device, dataset_name);
         } else if(std::filesystem::is_directory(scene_arg)){
             std::vector<std::string> all_glbs;
             for(auto& entry : std::filesystem::directory_iterator(scene_arg)){
@@ -41,17 +47,17 @@ namespace rl_tools{
                 };
                 return extract_number(a) < extract_number(b);
             });
-            if(static_cast<TI>(all_glbs.size()) < N_TOTAL_SCENES){
-                std::cerr << "Need at least " << N_TOTAL_SCENES << " GLB scenes, found " << all_glbs.size() << std::endl;
+            if(static_cast<TI>(all_glbs.size()) < N_SCENES){
+                std::cerr << "Need at least " << N_SCENES << " GLB scenes, found " << all_glbs.size() << std::endl;
                 utils::assert_exit(device, false, "Not enough GLB scenes");
             }
-            for(TI i = 0; i < N_TOTAL_SCENES; i++){
+            for(TI i = 0; i < N_SCENES; i++){
                 scene_paths.push_back(all_glbs[i]);
             }
             std::cout << "Selected " << scene_paths.size() << " scenes from " << scene_arg << std::endl;
         } else {
-            scene_paths.resize(N_TOTAL_SCENES, scene_arg);
-            std::cout << "Replicating single scene across " << N_TOTAL_SCENES << " renderers: " << scene_arg << std::endl;
+            scene_paths.resize(N_SCENES, scene_arg);
+            std::cout << "Replicating single scene across " << N_SCENES << " renderers: " << scene_arg << std::endl;
         }
 
         return scene_paths;
