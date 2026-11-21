@@ -20,6 +20,8 @@ set(RL_TOOLS_DISABLE_TESTS ON CACHE BOOL "" FORCE)
 # the ExTrack git snapshot re-runs on every build (~10s of pure overhead per Renderer
 # construction) and is useless for the JIT cache
 set(RL_TOOLS_DISABLE_GIT_DIFF ON CACHE BOOL "" FORCE)
+set(RL_TOOLS_DISABLE_CLI11 ON CACHE BOOL "" FORCE)
+set(RL_TOOLS_DISABLE_TENSORBOARD ON CACHE BOOL "" FORCE)
 set(RL_TOOLS_RL_ENVIRONMENTS_DISABLE_MUJOCO ON CACHE BOOL "" FORCE)
 set(RL_TOOLS_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 # an explicit backend selection hard-requires raytracing inside the rl_tools subtree
