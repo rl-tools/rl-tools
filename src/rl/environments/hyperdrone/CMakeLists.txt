@@ -1,3 +1,6 @@
 add_subdirectory(tasks/moving_gate)
 add_subdirectory(tasks/target_frame)
 add_subdirectory(tasks/visual_inertial_localization)
+if(RL_TOOLS_BACKEND_ENABLE_CUDA AND RL_TOOLS_HYPERLUX_BACKEND_RESOLVED STREQUAL "OPTIX" AND NOT RL_TOOLS_DISABLE_TAR AND RL_TOOLS_ENABLE_JSON)
+    add_subdirectory(tasks/drone_racing)
+endif()
