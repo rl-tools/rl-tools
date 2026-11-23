@@ -113,11 +113,12 @@ def extract_privileged_features(priv: torch.Tensor, ep_steps: torch.Tensor, max_
 
 
 class CostVolumeActor(nn.Module):
-    def __init__(self, height: int, width: int, stack_n: int, hidden_dim: int = 256, init_log_std: float = -1.35):
+    def __init__(self, height: int, width: int, stack_n: int, hidden_dim: int = 256, init_log_std: float = -1.35, use_prev_action: bool = True):
         super().__init__()
         self.height = height
         self.width = width
         self.stack_n = stack_n
+        self.use_prev_action = use_prev_action
         self.m0 = orthogonal_init(nn.Conv2d(112, 48, kernel_size=1, stride=1, padding=0))
         self.ms = orthogonal_init(nn.Conv2d(48, 48, kernel_size=3, stride=1, padding=1))
         self.m1 = orthogonal_init(nn.Conv2d(48, 48, kernel_size=3, stride=2, padding=1))
@@ -126,7 +127,7 @@ class CostVolumeActor(nn.Module):
 
         th = (height // 8 + 2 - 3) // 2 + 1
         tw = (width // 8 + 2 - 3) // 2 + 1
-        flat_dim = 64 * th * tw
+        flat_dim = 64 * th * tw + (4 if use_prev_action else 0)
 
         self.fc1 = orthogonal_init(nn.Linear(flat_dim, hidden_dim))
         self.ln1 = nn.LayerNorm(hidden_dim, eps=1e-5)
@@ -136,10 +137,16 @@ class CostVolumeActor(nn.Module):
         self.aux_head = orthogonal_init(nn.Linear(hidden_dim, 4), gain=0.5)
         self.log_std = nn.Parameter(torch.full((4,), float(init_log_std)))
 
-    def forward_cv(self, cv_mid: torch.Tensor, cv_coarse: torch.Tensor, forward_aux: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def forward_cv(self, cv_mid: torch.Tensor, cv_coarse: torch.Tensor, prev_action: torch.Tensor | None = None, forward_aux: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
         m = F.silu(self.m1(F.silu(self.ms(F.silu(self.m0(cv_mid))))))
         c = F.silu(self.c0(cv_coarse))
         top = F.silu(self.top(torch.cat([m, c], dim=1))).flatten(1)
+        if self.use_prev_action:
+            if prev_action is None:
+                pa_signed = torch.zeros((top.shape[0], 4), device=top.device, dtype=top.dtype)
+            else:
+                pa_signed = torch.stack([prev_action, -prev_action], dim=1).reshape(-1, 4).to(top.dtype)
+            top = torch.cat([top, pa_signed], dim=1)
         h1 = F.silu(self.ln1(self.fc1(top)))
         h2 = F.silu(self.ln2(self.fc2(h1)))
         raw_mean = self.mean_head(h2).view(-1, 2, 4)
@@ -150,10 +157,10 @@ class CostVolumeActor(nn.Module):
         aux = (0.5 * (raw_aux[:, 0] - raw_aux[:, 1])).to(torch.float32)
         return mean, aux
 
-    def forward(self, obs_hwc: torch.Tensor, forward_aux: bool = False) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    def forward(self, obs_hwc: torch.Tensor, prev_action: torch.Tensor | None = None, forward_aux: bool = False) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
         with torch.no_grad():
             cv_mid, cv_coarse = build_cost_volume(obs_hwc, self.stack_n)
-        mean, aux = self.forward_cv(cv_mid, cv_coarse, forward_aux=forward_aux)
+        mean, aux = self.forward_cv(cv_mid, cv_coarse, prev_action=prev_action, forward_aux=forward_aux)
         return mean, aux, cv_mid, cv_coarse
 
 
@@ -178,7 +185,7 @@ class PrivilegedCritic(nn.Module):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, height: int, width: int, stack_n: int, actor_hidden: int = 256, critic_hidden: int = 256, init_log_std: float = -1.35):
+    def __init__(self, height: int, width: int, stack_n: int, actor_hidden: int = 256, critic_hidden: int = 256, init_log_std: float = -1.35, use_prev_action: bool = True):
         super().__init__()
-        self.actor = CostVolumeActor(height, width, stack_n, hidden_dim=actor_hidden, init_log_std=init_log_std)
+        self.actor = CostVolumeActor(height, width, stack_n, hidden_dim=actor_hidden, init_log_std=init_log_std, use_prev_action=use_prev_action)
         self.critic = PrivilegedCritic(in_dim=23, hidden_dim=critic_hidden)

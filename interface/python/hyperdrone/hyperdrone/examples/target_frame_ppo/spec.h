@@ -53,12 +53,12 @@ namespace hyperdrone_user {
             4.0f,
             0.0f,
             0.5f,
-            0.1f,
-            0.05f,
-            0.0f,
-            0.0f,
+            0.14f,
+            0.07f,
+            0.025f,
+            0.012f,
             {0.0f, 0.0f, 0.0f, 0.0f},
-            {0.05f, 0.05f, 0.05f, 0.05f},
+            {0.30f, 0.30f, 0.30f, 0.30f},
             0.0f
         };
         static constexpr typename PARAMETERS_TYPE::MDP::Initialization init = {
@@ -114,7 +114,7 @@ namespace hyperdrone_user {
 
     struct TaskSpec: hd::tasks::target_frame::Specification<BASE_WORLD> {
         static constexpr TI IMAGE_STACK_N = 2;
-        static constexpr TI IMAGE_STACK_STRIDE = 3;
+        static constexpr TI IMAGE_STACK_STRIDE = 1;
         static constexpr TI PAD_CHANNELS_TO = 0;
         static constexpr T TARGET_FRAME_ROLL_PITCH_RANDOMIZATION_RANGE = 0.0f;
         static constexpr T TARGET_FRAME_BRIGHTNESS_MISMATCH_RANGE = 0.0f;

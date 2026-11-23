@@ -11,6 +11,8 @@ import time
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
 
 def _import_metra():
     try:
@@ -29,7 +31,7 @@ def _import_metra():
 _METRA = _import_metra()
 
 from hyperdrone import Config, HyperDrone
-from .eval import ACTOR_HIDDEN, CAMERA_FOV, CRITIC_HIDDEN, EPISODE_STEP_LIMIT, INIT_LOG_STD, SPEC_HEADER, STACK_N, evaluate_checkpoint, parse_scenes, save_checkpoint
+from .eval import ACTION_EMA, ACTOR_HIDDEN, CAMERA_FOV, CRITIC_HIDDEN, EPISODE_STEP_LIMIT, INIT_LOG_STD, SPEC_HEADER, STACK_N, evaluate_checkpoint, parse_scenes, save_checkpoint
 from .model import ActorCritic, extract_privileged_features
 
 
@@ -37,7 +39,7 @@ NUM_WORLDS = 8
 TRAIN_SCENES = 64
 EVAL_SCENES = 16
 SCENE_ROTATE_UPDATES = 10
-TOTAL_UPDATES = 650
+TOTAL_UPDATES = 750
 ROLLOUT_STEPS = 24
 UPDATE_EPOCHS = 3
 MINIBATCH_SIZE = 2048
@@ -53,6 +55,17 @@ VF_COEF = 0.5
 AUX_POSE_COEF = 0.40
 TEACHER_COEF = 0.25
 TEACHER_DECAY_FRAC = 0.45
+CAPS_T_L2 = 0.32
+CAPS_T_L1 = 0.18
+CAPS_BETA = 0.03
+CAPS_S_L2 = 0.06
+CAPS_S_SIGMA = 0.01
+CAPS_S_BATCH = 512
+CAPS_WARMUP_FRAC = 0.50
+TRAIN_LAG_MIN = 0.22
+TRAIN_LAG_MAX = 1.0
+TRAIN_DELAY1_PROB = 0.40
+TRAIN_DELAY2_PROB = 0.15
 MAX_GRAD_NORM = 0.5
 TARGET_KL = 0.03
 LOG_INTERVAL = 5
@@ -136,7 +149,7 @@ def train(args: argparse.Namespace) -> None:
         H4, W4 = H // 4, W // 4
         H8, W8 = H4 // 2, W4 // 2
 
-        model_spec = {"height": H, "width": W, "stack_n": STACK_N, "actor_hidden": ACTOR_HIDDEN, "critic_hidden": CRITIC_HIDDEN, "init_log_std": INIT_LOG_STD}
+        model_spec = {"height": H, "width": W, "stack_n": STACK_N, "actor_hidden": ACTOR_HIDDEN, "critic_hidden": CRITIC_HIDDEN, "init_log_std": INIT_LOG_STD, "use_prev_action": True}
         env_spec = {
             "spec_header_source": spec_source,
             "spec_header_sha256": spec_sha256,
@@ -145,6 +158,7 @@ def train(args: argparse.Namespace) -> None:
             "episode_step_limit": EPISODE_STEP_LIMIT,
             "control_dt": control_dt,
             "camera_fov": CAMERA_FOV,
+            "action_ema": ACTION_EMA,
             "train_scenes": train_scenes,
             "val_scenes": val_scenes,
         }
@@ -175,6 +189,17 @@ def train(args: argparse.Namespace) -> None:
                 "aux_pose_coef": AUX_POSE_COEF,
                 "teacher_coef": TEACHER_COEF,
                 "teacher_decay_frac": TEACHER_DECAY_FRAC,
+                "action_ema": ACTION_EMA,
+                "caps_t_l2": CAPS_T_L2,
+                "caps_t_l1": CAPS_T_L1,
+                "caps_beta": CAPS_BETA,
+                "caps_s_l2": CAPS_S_L2,
+                "caps_s_sigma": CAPS_S_SIGMA,
+                "caps_warmup_frac": CAPS_WARMUP_FRAC,
+                "train_lag_min": TRAIN_LAG_MIN,
+                "train_lag_max": TRAIN_LAG_MAX,
+                "train_delay1_prob": TRAIN_DELAY1_PROB,
+                "train_delay2_prob": TRAIN_DELAY2_PROB,
                 "max_grad_norm": MAX_GRAD_NORM,
                 "target_kl": TARGET_KL,
             },
@@ -187,6 +212,9 @@ def train(args: argparse.Namespace) -> None:
 
         cv_mid_buf = torch.empty((T, total_envs, 2, 112, H4, W4), dtype=torch.bfloat16, device=device)
         cv_coarse_buf = torch.empty((T, total_envs, 2, 32, H8, W8), dtype=torch.bfloat16, device=device)
+        prev_act_buf = torch.empty((T, total_envs, 4), dtype=torch.float32, device=device)
+        prev_mean_buf = torch.empty((T, total_envs, 4), dtype=torch.float32, device=device)
+        has_prev_buf = torch.empty((T, total_envs), dtype=torch.float32, device=device)
         priv_feat_buf = torch.empty((T, total_envs, 23), dtype=torch.float32, device=device)
         act_buf = torch.empty((T, total_envs, 4), dtype=torch.float32, device=device)
         logprob_buf = torch.empty((T, total_envs), dtype=torch.float32, device=device)
@@ -203,13 +231,33 @@ def train(args: argparse.Namespace) -> None:
         ep_steps = torch.zeros((total_envs,), dtype=torch.int32, device=device)
         running_ret = torch.zeros((total_envs,), dtype=torch.float32, device=device)
         prev_action = torch.zeros((total_envs, 4), dtype=torch.float32, device=device)
+        prev_mean = torch.zeros((total_envs, 4), dtype=torch.float32, device=device)
+        exec_filt = torch.zeros((total_envs, 4), dtype=torch.float32, device=device)
+        delayed_buf1 = torch.zeros((total_envs, 4), dtype=torch.float32, device=device)
+        delayed_buf2 = torch.zeros((total_envs, 4), dtype=torch.float32, device=device)
+        env_lag = torch.ones((total_envs, 1), dtype=torch.float32, device=device)
+        env_delay = torch.zeros((total_envs, 1), dtype=torch.int32, device=device)
 
+        def sample_actuator_dr(mask: torch.Tensor | None = None) -> None:
+            nonlocal env_lag, env_delay
+            r = torch.rand((total_envs, 1), device=device)
+            new_delay = torch.where(r < TRAIN_DELAY2_PROB, torch.full_like(r, 2, dtype=torch.int32), torch.where(r < TRAIN_DELAY2_PROB + TRAIN_DELAY1_PROB, torch.ones_like(r, dtype=torch.int32), torch.zeros_like(r, dtype=torch.int32)))
+            new_lag = torch.empty((total_envs, 1), device=device).uniform_(TRAIN_LAG_MIN, TRAIN_LAG_MAX)
+            if mask is None:
+                env_lag = new_lag
+                env_delay = new_delay
+            else:
+                m = mask.unsqueeze(-1)
+                env_lag = torch.where(m, new_lag, env_lag)
+                env_delay = torch.where(m, new_delay, env_delay)
+
+        sample_actuator_dr(None)
         env.reset(None)
         env.observe(out=obs_step)
         env.observe_privileged(out=priv_step)
         with torch.no_grad():
-            pf_warm = extract_privileged_features(priv_step, ep_steps, EPISODE_STEP_LIMIT, prev_action)
-            model.actor(obs_step_hwc, forward_aux=False)
+            pf_warm = extract_privileged_features(priv_step, ep_steps, EPISODE_STEP_LIMIT, exec_filt)
+            model.actor(obs_step_hwc, prev_action=prev_action, forward_aux=False)
             model.critic(pf_warm)
         torch.cuda.synchronize(device)
 
@@ -244,9 +292,13 @@ def train(args: argparse.Namespace) -> None:
 
             with torch.no_grad():
                 for step_i in range(T):
-                    pf = extract_privileged_features(priv_step, ep_steps, EPISODE_STEP_LIMIT, prev_action)
+                    pf = extract_privileged_features(priv_step, ep_steps, EPISODE_STEP_LIMIT, exec_filt)
                     priv_feat_buf[step_i].copy_(pf)
-                    mean, _, cv_mid, cv_coarse = model.actor(obs_step_hwc, forward_aux=False)
+                    prev_act_buf[step_i].copy_(prev_action)
+                    prev_mean_buf[step_i].copy_(prev_mean)
+                    has_prev_buf[step_i].copy_((ep_steps > 0).to(torch.float32))
+
+                    mean, _, cv_mid, cv_coarse = model.actor(obs_step_hwc, prev_action=prev_action, forward_aux=False)
                     cv_mid_buf[step_i].copy_(cv_mid.view(total_envs, 2, 112, H4, W4))
                     cv_coarse_buf[step_i].copy_(cv_coarse.view(total_envs, 2, 32, H8, W8))
                     val_buf[step_i].copy_(model.critic(pf))
@@ -256,9 +308,15 @@ def train(args: argparse.Namespace) -> None:
                     logp, _ = gaussian_logprob_entropy(mean, model.actor.log_std, act)
                     act_buf[step_i].copy_(act)
                     logprob_buf[step_i].copy_(logp)
-                    act_clamped = act.clamp(-1.0, 1.0).contiguous()
 
-                    env.step(act_clamped)
+                    raw_cmd = act.clamp(-1.0, 1.0)
+                    cmd = ((1.0 - ACTION_EMA) * prev_action + ACTION_EMA * raw_cmd) if ACTION_EMA < 1.0 else raw_cmd
+                    delayed_cmd = torch.where(env_delay == 2, delayed_buf2, torch.where(env_delay == 1, delayed_buf1, cmd))
+                    delayed_buf2 = delayed_buf1
+                    delayed_buf1 = cmd
+                    exec_filt = (1.0 - env_lag) * exec_filt + env_lag * delayed_cmd
+
+                    env.step(exec_filt.contiguous())
                     env.rewards(out=rew_buf[step_i])
                     env.terminated(out=term_buf[step_i])
                     env.observe_privileged(out=priv_step)
@@ -285,24 +343,32 @@ def train(args: argparse.Namespace) -> None:
                         ep_stats_acc[4] += (succ.to(torch.float32) * dm).sum()
                         ep_stats_acc[5] += dm.sum()
                     if has_trunc:
-                        trunc_pf = extract_privileged_features(priv_step, ep_steps, EPISODE_STEP_LIMIT, act_clamped)
+                        trunc_pf = extract_privileged_features(priv_step, ep_steps, EPISODE_STEP_LIMIT, exec_filt)
                         trunc_val_buf[step_i].copy_(model.critic(trunc_pf))
 
                     ep_steps = torch.where(is_done, torch.zeros_like(ep_steps), ep_steps)
                     running_ret = torch.where(is_done, torch.zeros_like(running_ret), running_ret)
-                    prev_action = torch.where(is_done.unsqueeze(-1), torch.zeros_like(prev_action), act_clamped)
+                    prev_action = torch.where(is_done.unsqueeze(-1), torch.zeros_like(prev_action), cmd)
+                    prev_mean = torch.where(is_done.unsqueeze(-1), torch.zeros_like(prev_mean), mean.clamp(-1.0, 1.0))
+                    exec_filt = torch.where(is_done.unsqueeze(-1), torch.zeros_like(exec_filt), exec_filt)
+                    delayed_buf1 = torch.where(is_done.unsqueeze(-1), torch.zeros_like(delayed_buf1), delayed_buf1)
+                    delayed_buf2 = torch.where(is_done.unsqueeze(-1), torch.zeros_like(delayed_buf2), delayed_buf2)
                     if has_done:
+                        sample_actuator_dr(is_done)
                         env.reset(done_buf[step_i])
                     env.observe(out=obs_step)
                     if has_done:
                         env.observe_privileged(out=priv_step)
 
-                next_pf = extract_privileged_features(priv_step, ep_steps, EPISODE_STEP_LIMIT, prev_action)
+                next_pf = extract_privileged_features(priv_step, ep_steps, EPISODE_STEP_LIMIT, exec_filt)
                 next_val = model.critic(next_pf)
                 adv_buf, ret_buf = compute_gae(rew_buf, val_buf, term_buf, done_buf, trunc_buf, trunc_val_buf, next_val)
 
                 cv_mid_flat = cv_mid_buf.view(batch_size, 2, 112, H4, W4)
                 cv_coarse_flat = cv_coarse_buf.view(batch_size, 2, 32, H8, W8)
+                prev_act_flat = prev_act_buf.view(batch_size, 4)
+                prev_mean_flat = prev_mean_buf.view(batch_size, 4)
+                has_prev_flat = has_prev_buf.view(batch_size)
                 priv_flat = priv_feat_buf.view(batch_size, 23)
                 act_flat = act_buf.view(batch_size, 4)
                 old_logp_flat = logprob_buf.view(batch_size)
@@ -321,6 +387,7 @@ def train(args: argparse.Namespace) -> None:
             pg_list, vl_list, ent_list, kl_list, cf_list = [], [], [], [], []
             early_stopped = False
             teacher_w_now = TEACHER_COEF * (1.0 - frac / TEACHER_DECAY_FRAC) if frac < TEACHER_DECAY_FRAC else 0.0
+            caps_scale = 0.25 + 0.75 * min(1.0, frac / CAPS_WARMUP_FRAC) if CAPS_WARMUP_FRAC > 0.0 else 1.0
 
             for _ in range(UPDATE_EPOCHS):
                 perm = torch.randperm(batch_size, device=device)
@@ -329,6 +396,9 @@ def train(args: argparse.Namespace) -> None:
                     idx = perm[start : start + minibatch_size]
                     mb_mid = cv_mid_flat[idx].view(-1, 112, H4, W4)
                     mb_coarse = cv_coarse_flat[idx].view(-1, 32, H8, W8)
+                    mb_prev_act = prev_act_flat[idx]
+                    mb_prev_mean = prev_mean_flat[idx]
+                    mb_has_prev = has_prev_flat[idx]
                     mb_priv = priv_flat[idx]
                     mb_act = act_flat[idx]
                     mb_old_logp = old_logp_flat[idx]
@@ -336,7 +406,7 @@ def train(args: argparse.Namespace) -> None:
                     mb_ret = ret_flat[idx]
 
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        mean, aux_pred = model.actor.forward_cv(mb_mid, mb_coarse, forward_aux=True)
+                        mean, aux_pred = model.actor.forward_cv(mb_mid, mb_coarse, prev_action=mb_prev_act, forward_aux=True)
                     v_pred = model.critic(mb_priv)
 
                     new_logp, entropy = gaussian_logprob_entropy(mean, model.actor.log_std, mb_act)
@@ -355,6 +425,20 @@ def train(args: argparse.Namespace) -> None:
                         teach_tgt = torch.stack([mb_priv[:, 3] * 2.5, mb_priv[:, 4] * 2.5, mb_priv[:, 5] * 2.5, -mb_priv[:, 8] * 2.5], dim=-1).clamp(-1.0, 1.0)
                         teach_loss = 0.5 * (mean - teach_tgt).pow(2).sum(dim=-1).mean()
                         actor_loss = actor_loss + teacher_w_now * teach_loss
+
+                    denom = mb_has_prev.sum().clamp_min(1.0)
+                    caps_t_l2 = (0.5 * (mean - mb_prev_mean).pow(2).sum(dim=-1) * mb_has_prev).sum() / denom
+                    caps_t_l1 = (F.smooth_l1_loss(mean, mb_prev_mean, beta=CAPS_BETA, reduction="none").sum(dim=-1) * mb_has_prev).sum() / denom
+                    actor_loss = actor_loss + caps_scale * (CAPS_T_L2 * caps_t_l2 + CAPS_T_L1 * caps_t_l1)
+
+                    if CAPS_S_L2 > 0.0:
+                        n_s = min(CAPS_S_BATCH, minibatch_size)
+                        mid_s = cv_mid_flat[idx[:n_s]].view(-1, 112, H4, W4)
+                        coarse_s = cv_coarse_flat[idx[:n_s]].view(-1, 32, H8, W8)
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                            mean_noisy, _ = model.actor.forward_cv(mid_s + CAPS_S_SIGMA * torch.randn_like(mid_s), coarse_s + CAPS_S_SIGMA * torch.randn_like(coarse_s), prev_action=mb_prev_act[:n_s], forward_aux=False)
+                        caps_s = 0.5 * (mean_noisy - mean[:n_s].detach()).pow(2).sum(dim=-1).mean()
+                        actor_loss = actor_loss + (caps_scale * CAPS_S_L2) * caps_s
 
                     v_loss = 0.5 * (v_pred - mb_ret).pow(2).mean()
 
@@ -391,6 +475,11 @@ def train(args: argparse.Namespace) -> None:
                 ep_steps.zero_()
                 running_ret.zero_()
                 prev_action.zero_()
+                prev_mean.zero_()
+                exec_filt.zero_()
+                delayed_buf1.zero_()
+                delayed_buf2.zero_()
+                sample_actuator_dr(None)
                 env.observe(out=obs_step)
                 env.observe_privileged(out=priv_step)
                 torch.cuda.synchronize(device)
@@ -436,6 +525,7 @@ def train(args: argparse.Namespace) -> None:
                 "ent": round(ent_mean, 3),
                 "lr": round(lr_now, 7),
                 "teacher_w": round(teacher_w_now, 5),
+                "caps_scale": round(caps_scale, 4),
                 "std": [round(float(s), 3) for s in std_vec],
                 "kl_stop": early_stopped,
             }
@@ -470,6 +560,9 @@ def train(args: argparse.Namespace) -> None:
         log_metra(f"{METRA_PREFIX}/val_success_5cm", val_metrics["success_5cm_3deg"])
         log_metra(f"{METRA_PREFIX}/val_term_rate", val_metrics["term_rate"])
         log_metra(f"{METRA_PREFIX}/val_hold_frac", val_metrics["hold_frac_second_half"])
+        log_metra(f"{METRA_PREFIX}/val_action_rate", val_metrics["action_rate_l2"])
+        log_metra(f"{METRA_PREFIX}/val_settled_action_rate", val_metrics["settled_action_rate_l2"])
+        log_metra(f"{METRA_PREFIX}/val_hf_power_5hz", val_metrics["hf_power_5hz"])
 
 
 def build_parser() -> argparse.ArgumentParser:
