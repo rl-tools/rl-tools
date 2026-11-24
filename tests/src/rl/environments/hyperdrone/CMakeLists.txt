@@ -369,3 +369,7 @@ if(RL_TOOLS_ENABLE_HYPERLUX)
         gtest_discover_tests(test_rl_environments_hyperdrone_drones_cuda)
     endif()
 endif()
+
+add_executable(test_rl_environments_hyperdrone_drone_racing drone_racing.cpp)
+target_link_libraries(test_rl_environments_hyperdrone_drone_racing PRIVATE RLtools::RLtools GTest::gtest_main)
+gtest_discover_tests(test_rl_environments_hyperdrone_drone_racing PROPERTIES TIMEOUT 20)
