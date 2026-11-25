@@ -15,10 +15,12 @@ CORE_HALF_SIZE = 25.0
 SUPERELLIPSE_EXPONENT = 6.0
 RIM_HEIGHT = 5.5
 GROUND_SPACING = 0.5
-GROUND_TEXTURE_SIZE = 2048
+GROUND_TEXTURE_SIZE = 4096
+GROUND_NORMAL_SIZE = 2048
+JPEG_QUALITY = 90
 FIELD_SIZE = 512
-AO_GRID_SIZE = 256
-AO_GROUND_RAYS = 32
+AO_GRID_SIZE = 512
+AO_GROUND_RAYS = 24
 AO_PART_RAYS = 12
 VISIBILITY_REFERENCE = 0.1
 VISIBILITY_GAMMA = 0.55
@@ -26,14 +28,24 @@ LIGHT_FACTOR_MIN = 0.3
 LIGHT_FACTOR_MAX = 2.4
 TRUNK_FACTOR_MAX = 1.7
 BANDS = 24
-BAND_HEIGHT = 4
-ATLAS_WIDTH = 64
+BAND_HEIGHT = 32
+BAND_PADDING = 3
+ATLAS_WIDTH = 128
 TRUNK_TINTS = 10
 BARK_HEIGHT_SPAN = 32.0
 LOG_TEXTURE_LENGTH = 4.0
-SKY = (0.82, 0.86, 0.9)
-AMBIENT = (1.05, 1.08, 1.12)
-LIGHTS = (((0.35, 0.2, 0.92), 0.45), ((-0.6, -0.5, 0.6), 0.12))
+SKY = (0.78, 0.85, 0.94)
+BOUNCE = (0.1, 0.13, 0.08)
+SKY_TINT = (0.84, 0.92, 1.0)
+SKY_BRIGHTNESS = 1.45
+SKY_AMBIENT = 0.35
+SKY_RINGS = ((90.0, 1), (40.0, 6))
+SUN_ELEVATION = math.radians(38.0)
+SUN_AZIMUTH = math.radians(-140.0)
+SUN_DISTANCE = 3000.0
+SUN_IRRADIANCE = 13.0
+SUN_COLOR = (1.0, 0.9, 0.76)
+SUN_SPREAD = math.radians(0.6)
 MATURE_DENSITY = 0.05
 YOUNG_DENSITY = 0.14
 MIDSTOREY_COUNT = 90
@@ -44,7 +56,7 @@ SCATTERED_ROCKS = 22
 STUMP_COUNT = 14
 SPRUCE_SAPLINGS = 70
 BIRCH_SAPLINGS = 12
-GROUND_COVER = (("fern", 420, 20000), ("shrub", 1400, 40000), ("branch", 220, 4000))
+GROUND_COVER = (("fern", 420, 20000), ("shrub", 1400, 40000), ("branch", 220, 4000), ("grass", 1300, 60000), ("cushion", 320, 30000))
 BACKDROP_DISTANCE = 2.0
 BACKDROP_TOP = 26.0
 BACKDROP_SPAN = (-4.0, 34.0)
@@ -169,16 +181,16 @@ def upsample(field, size):
     return rows[:, index] * (1 - fraction)[None, :] + rows[:, index + 1] * fraction[None, :]
 
 
-def image(name, pixels, directory, color):
+def image(name, pixels, directory, color, quality=None):
     height, width = pixels.shape[:2]
     rgba = np.ones((height, width, 4), dtype=np.float32)
     rgba[..., :3] = pixels
     result = bpy.data.images.new(name, width, height, alpha=False)
     result.colorspace_settings.name = "sRGB" if color else "Non-Color"
     result.pixels.foreach_set(np.flipud(rgba).ravel())
-    result.filepath_raw = str(directory / f"{name}.png")
-    result.file_format = "PNG"
-    result.save()
+    result.filepath_raw = str(directory / f"{name}.{'png' if quality is None else 'jpg'}")
+    result.file_format = "PNG" if quality is None else "JPEG"
+    result.save(quality=quality or 90)
     return result
 
 
@@ -298,8 +310,12 @@ def grid_triangles(rows, columns, wrap=False):
     return np.stack([a, b, b + columns, a, b + columns, a + columns], -1).reshape(-1, 3)
 
 
-def atlas_uvs(s, count):
-    return np.column_stack([np.broadcast_to(atlas_u(s), (count,)), np.full(count, 0.5)])
+def atlas_uvs(s, count, q=0.5):
+    return np.column_stack([np.broadcast_to(atlas_u(s), (count,)), np.broadcast_to(np.asarray(q, float), (count,))])
+
+
+def band_v(band, q):
+    return 1 - (band * BAND_HEIGHT + BAND_PADDING + q * (BAND_HEIGHT - 2 * BAND_PADDING)) / (BANDS * BAND_HEIGHT)
 
 
 def tube(part, path, radii, sides, material, s):
@@ -310,7 +326,7 @@ def tube(part, path, radii, sides, material, s):
     angles = np.arange(sides) * 2 * math.pi / sides
     ring = np.cos(angles)[None, :, None] * first[:, None, :] + np.sin(angles)[None, :, None] * second[:, None, :]
     positions = path[:, None, :] + np.asarray(radii)[:, None, None] * ring
-    uvs = atlas_uvs(np.repeat(np.asarray(s, float), sides), len(path) * sides)
+    uvs = atlas_uvs(np.repeat(np.asarray(s, float), sides), len(path) * sides, 0.5 + 0.5 * ring[..., 2].ravel())
     return part.add(positions, ring, uvs, grid_triangles(len(path), sides, wrap=True), material)
 
 
@@ -321,30 +337,30 @@ def cap(part, ring, center, material, s):
     return part.add(np.vstack([center, ring]), UP, atlas_uvs(s, count + 1), triangles, material)
 
 
-def rosette(part, rng, center, normal, radius, points, s, material):
+def rosette(part, rng, center, normal, radius, points, s, material, inner=0.55):
     helper = UP if abs(normal[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
     first = normalize(np.cross(normal, helper))
     second = np.cross(normal, first)
     angles = rng.uniform(0.0, 2 * math.pi) + np.arange(points) * 2 * math.pi / points
-    radii = radius * np.where(np.arange(points) % 2 == 0, 1.0, 0.55) * rng.uniform(0.85, 1.15, points)
+    radii = radius * np.where(np.arange(points) % 2 == 0, 1.0, inner) * rng.uniform(0.75, 1.2, points)
     outline = center + radii[:, None] * (np.cos(angles)[:, None] * first + np.sin(angles)[:, None] * second) + np.outer(rng.uniform(-0.25, 0.1, points) * radius, normal)
     index = np.arange(points)
     triangles = np.stack([np.zeros(points, np.int64), 1 + index, 1 + (index + 1) % points], 1)
-    return part.add(np.vstack([center, outline]), normal, atlas_uvs(s, points + 1), triangles, material)
+    return part.add(np.vstack([center, outline]), normal, atlas_uvs(s, points + 1, np.append(0.0, np.ones(points))), triangles, material)
 
 
 def feather(part, rachis, side, profile, curtain, normal, s, material, notch_depth=0.1, reach=0.55):
     count = len(rachis) - 1
     step = rachis[1:] - rachis[:-1]
     middle = 0.5 * (profile[:-1] + profile[1:])
-    positions, normals, shades = [rachis], [np.broadcast_to(normal, rachis.shape)], [s]
+    positions, normals, shades, depths = [rachis], [np.broadcast_to(normal, rachis.shape)], [s], [np.zeros(count + 1)]
     for sign in (1.0, -1.0):
         notch = 0.7 * rachis[:-1] + 0.3 * rachis[1:] + np.outer(sign * notch_depth * middle, side) - np.outer(0.3 * curtain * middle, UP)
         edge = rachis[1:] + reach * step + np.outer(sign * profile[1:], side) - np.outer(0.45 * curtain * profile[1:], UP)
-        tilted = np.broadcast_to(normalize(normal + sign * 0.25 * side), notch.shape)
         positions += [notch, edge]
-        normals += [tilted, tilted]
+        normals += [np.broadcast_to(normalize(normal + sign * 0.6 * side - 0.2 * UP), notch.shape), normalize(normal + sign * 0.3 * side + 0.25 * normalize(step))]
         shades += [s[:-1] + 0.03, s[1:] + 0.08]
+        depths += [np.full(count, 0.35), np.ones(count)]
     index = np.arange(count)
     triangles = []
     for side_index in range(2):
@@ -352,7 +368,7 @@ def feather(part, rachis, side, profile, curtain, normal, s, material, notch_dep
         edge_index = notch_index + count
         triangles += [np.stack([index, notch_index, edge_index], 1), np.stack([index, edge_index, index + 1], 1)]
     shade = np.concatenate(shades)
-    return part.add(np.concatenate(positions), np.concatenate(normals), atlas_uvs(shade, len(shade)), np.concatenate(triangles), material)
+    return part.add(np.concatenate(positions), np.concatenate(normals), atlas_uvs(shade, len(shade), np.concatenate(depths)), np.concatenate(triangles), material)
 
 
 def bough(part, origin, azimuth, length, elevation, droop, width, intervals, curtain, tip):
@@ -362,8 +378,12 @@ def bough(part, origin, azimuth, length, elevation, droop, width, intervals, cur
     along = length * t
     rachis = origin + np.outer(along, horizontal) + np.outer(along * math.tan(elevation) - droop * along ** 2 / length, UP)
     s = (t - BOUGH_START) / (1 - BOUGH_START)
-    profile = width * np.sin(np.pi * (0.04 + 0.9 * s)) ** 0.9
-    start = feather(part, rachis, side, profile, curtain, normalize(0.55 * horizontal + 0.8 * UP), s * tip, "needles")
+    profile = width * np.sin(np.pi * (0.04 + 0.9 * s)) ** 0.9 * (1.0 if intervals < 6 else 0.75)
+    if intervals < 6:
+        start = feather(part, rachis, side, profile, curtain, normalize(0.55 * horizontal + 0.8 * UP), s * tip, "needles")
+    else:
+        start = feather(part, rachis, side, profile, curtain - 0.8, normalize(0.55 * horizontal + 0.8 * UP), s * tip, "needles")
+        feather(part, rachis - 0.03 * UP, side, 0.7 * profile, curtain + 1.2, normalize(0.85 * horizontal + 0.2 * UP), s * tip, "needles")
     part.banded(start, rachis[int(0.6 * intervals)] + 0.08 * UP)
 
 
@@ -440,7 +460,7 @@ def dead_branches(part, rng, stem, bottom, top, rate, length_range, radius):
 def spruce(rng, base, height, radius, crown_base, crown_radius, intervals, spacing, neighbors, dead):
     part = Part()
     stem = Stem(rng, base, height, radius, 0.55, 0.05)
-    stem.build(part, "bark_spruce", {3: 7, 4: 8, 6: 9, 7: 10}[intervals] if height > 3 else 5, {3: 2.5, 4: 2.0, 6: 1.5, 7: 1.5}[intervals] if height > 3 else height / 2, rng.uniform())
+    stem.build(part, "bark_spruce", {3: 7, 4: 8, 9: 9, 10: 10}[intervals] if height > 3 else 5, {3: 2.5, 4: 2.0, 9: 1.5, 10: 1.5}[intervals] if height > 3 else height / 2, rng.uniform())
     part.tint_points = stem.tint_points(crown_base + 1.0)
     tip = rng.uniform(0.8, 1.0)
     z = crown_base
@@ -448,7 +468,7 @@ def spruce(rng, base, height, radius, crown_base, crown_radius, intervals, spaci
     while z < height - 0.3 * spacing:
         u = (z - crown_base) / (height - crown_base)
         reach = crown_radius * (1 - u) ** 0.85 * (0.7 + 0.3 * min(u / 0.15, 1.0))
-        count = int(rng.integers(*{3: (3, 5), 4: (4, 5), 6: (4, 6), 7: (4, 7)}[intervals]))
+        count = int(rng.integers(*{3: (3, 5), 4: (4, 5), 9: (4, 6), 10: (4, 6)}[intervals]))
         for k in range(count):
             azimuth = whorl * 2.4 + k * 2 * math.pi / count + rng.uniform(-0.3, 0.3)
             length = max(min(reach * rng.uniform(0.8, 1.1), neighbor_reach(neighbors, azimuth)), 0.12)
@@ -481,7 +501,7 @@ def birch(rng, base, height, radius, crown_base, crown_radius, detail):
     stem.build(part, "bark_birch", 9 if detail else 7, 1.4 if detail else 2.5, rng.uniform())
     part.tint_points = stem.tint_points(crown_base + 1.0)
     crown_center = stem.center(0.5 * (crown_base + height))
-    step = 0.26 if detail else 0.42
+    step = 0.19 if detail else 0.42
     for k, z in enumerate(np.sort(rng.uniform(crown_base, 0.9 * height, int(rng.integers(10, 16)) if detail else 7))):
         u = (z - crown_base) / (height - crown_base)
         reach = crown_radius * (0.4 + 0.6 * math.sin(math.pi * min(0.1 + 0.85 * u, 1.0)))
@@ -507,7 +527,7 @@ def birch(rng, base, height, radius, crown_base, crown_radius, detail):
                 for chain in range(int(rng.integers(1, 4))):
                     center = point + rng.normal(0.0, 0.08, 3) - UP * (0.08 + 0.17 * chain)
                     normal = normalize(0.6 * normalize(center - crown_center) + 0.7 * UP + rng.normal(0.0, 0.3, 3))
-                    start = rosette(part, rng, center, normal, rng.uniform(0.11, 0.17) * (1.0 if detail else 1.4), 6, rng.uniform(), "leaves")
+                    start = rosette(part, rng, center, normal, rng.uniform(0.07, 0.11) * (1.0 if detail else 1.4), 10, rng.uniform(), "leaves", 0.75)
                     part.banded(start, center + 0.06 * UP)
     return part
 
@@ -577,7 +597,7 @@ def rock(rng, center, size):
     rotation = np.array([[math.cos(yaw), -math.sin(yaw), 0.0], [math.sin(yaw), math.cos(yaw), 0.0], [0.0, 0.0, 1.0]])
     positions = center + (shaped * scale) @ rotation.T
     normals = vertex_normals(positions, triangles)
-    start = part.add(positions, normals, atlas_uvs(0.5 * (normals[:, 2] + 1) + 2.0 * displacement, len(positions)), triangles, "rock")
+    start = part.add(positions, normals, atlas_uvs(0.5 * (normals[:, 2] + 1) + 2.0 * displacement, len(positions), rng.uniform(size=len(positions)) ** 3), triangles, "rock")
     part.banded(start, center + UP * (scale[2] + 0.1))
     return part
 
@@ -628,6 +648,17 @@ def resting(terrain, start, end, radius_start, radius_end, sink, fixed_height=No
     return np.array([*start, required[0] + lift]), np.array([*end, required[-1] + lift])
 
 
+def disc(apex, rings):
+    count = rings.shape[1]
+    index = np.arange(count)
+    following = (index + 1) % count
+    triangles = [np.stack([np.zeros(count, np.int64), 1 + index, 1 + following], 1)]
+    for k in range(rings.shape[0] - 1):
+        inner, outer = 1 + count * k, 1 + count * (k + 1)
+        triangles += [np.stack([inner + index, outer + index, outer + following], 1), np.stack([inner + index, outer + following, inner + following], 1)]
+    return np.vstack([apex, rings.reshape(-1, 3)]), np.concatenate(triangles)
+
+
 def windthrow(rng, terrain):
     part = Part()
     base = np.array(WINDTHROW_BASE)
@@ -635,34 +666,33 @@ def windthrow(rng, terrain):
     side = np.array([-fall[1], fall[0], 0.0])
     plate_radius = 1.6
     center = terrain.point(*base, plate_radius * 0.75)
-    angles = np.linspace(0.0, 2 * math.pi, 19)[:-1]
-    profile = plate_radius * (1 + 0.14 * np.sin(3 * angles + 0.4) + 0.1 * np.sin(7 * angles + 1.3) + 0.08 * rng.normal(size=18))
+    segments = 28
+    angles = np.linspace(0.0, 2 * math.pi, segments + 1)[:-1]
+    profile = plate_radius * (1 + 0.14 * np.sin(3 * angles + 0.4) + 0.1 * np.sin(7 * angles + 1.3) + 0.08 * rng.normal(size=segments))
     ring = np.cos(angles)[:, None] * side + np.sin(angles)[:, None] * UP
-    fractions = np.array([0.35, 0.7, 1.0])
+    fractions = np.array([0.25, 0.5, 0.75, 1.0])
     spread = fractions[:, None, None] * profile[None, :, None] * ring[None]
-    front = center + 0.25 * fall + spread + np.multiply.outer(rng.uniform(-0.12, 0.12, (3, 18)), fall)
-    back = center - 0.3 * fall + 0.85 * spread - np.multiply.outer(0.45 * (1 - fractions[:, None] ** 2) + rng.uniform(0.0, 0.15, (3, 18)), fall)
-    index = np.arange(18)
-    following = (index + 1) % 18
-    triangles = []
-    for offset, apex, flip in ((2, 0, False), (56, 1, True)):
-        faces = [np.stack([np.full(18, apex), offset + index, offset + following], 1)]
-        for k in range(2):
-            inner, outer = offset + 18 * k, offset + 18 * (k + 1)
-            faces += [np.stack([inner + index, outer + index, outer + following], 1), np.stack([inner + index, outer + following, inner + following], 1)]
-        faces = np.concatenate(faces)
-        triangles.append(faces[:, ::-1] if flip else faces)
-    triangles.append(np.stack([38 + index, 92 + index, 92 + following], 1))
-    triangles.append(np.stack([38 + index, 92 + following, 38 + following], 1))
-    positions = np.vstack([center + 0.3 * fall, center - 0.75 * fall, front.reshape(-1, 3), back.reshape(-1, 3)])
-    normals = np.vstack([fall, -fall, normalize(np.broadcast_to(fall, (3, 18, 3)) + spread).reshape(-1, 3), normalize(spread - np.broadcast_to(fall, (3, 18, 3))).reshape(-1, 3)])
-    start = part.add(positions, normals, atlas_uvs(rng.uniform(size=len(positions)), len(positions)), np.concatenate(triangles), "soil")
-    part.banded(start, center + UP * (plate_radius + 0.2))
-    for _ in range(32):
-        corner = int(rng.integers(18))
-        heading = normalize(0.8 * ring[corner] - rng.uniform(0.0, 0.8) * fall + rng.normal(0.0, 0.3, 3))
-        path = branch_path(front[2, corner] - 0.15 * ring[corner] - rng.uniform(0.0, 0.5) * fall, heading, rng.uniform(0.3, 1.4), 0.25, 3)
-        part.banded(tube(part, path, rng.uniform(0.03, 0.09) * np.array([1.0, 0.5, 0.12]), 4, "deadwood", np.array([0.2, 0.5, 0.8])), path[1] + 0.15 * UP)
+    front = center + 0.25 * fall + spread + np.multiply.outer(rng.uniform(-0.18, 0.18, (4, segments)), fall)
+    back = center - 0.3 * fall + 0.85 * spread - np.multiply.outer(0.45 * (1 - fractions[:, None] ** 2) + rng.uniform(0.0, 0.25, (4, segments)), fall)
+    for apex, rings, facing, material in ((center + 0.3 * fall, front, fall, "soil"), (center - 0.75 * fall, back, -fall, "soil")):
+        positions, triangles = disc(apex, rings)
+        normals = normalize(facing + 0.3 * np.vstack([np.zeros((1, 3)), np.broadcast_to(ring, rings.shape).reshape(-1, 3)]))
+        polar = np.vstack([np.zeros((1, 2)), np.stack(np.broadcast_arrays(fractions[:, None], angles[None, :]), -1).reshape(-1, 2)])
+        uvs = atlas_uvs(0.3 + 0.15 * np.sin(3 * polar[:, 1] + 4 * polar[:, 0]), len(positions), 0.5 + 0.4 * np.cos(2 * polar[:, 1] + 3 * polar[:, 0]))
+        part.banded(part.add(positions, normals, uvs, triangles, material), center + UP * (plate_radius + 0.2))
+    band = np.stack([front[-1], back[-1]])
+    part.banded(part.add(band, np.broadcast_to(ring, band.shape), atlas_uvs(np.repeat([0.3, 0.9], segments), 2 * segments, np.tile(0.5 + 0.45 * np.sin(angles), 2)), grid_triangles(2, segments, wrap=True), "soil"), center + UP * (plate_radius + 0.2))
+    for _ in range(40):
+        layer, corner = int(rng.integers(1, 4)), int(rng.integers(segments))
+        heading = normalize(0.6 * ring[corner] - rng.uniform(0.3, 1.0) * fall + rng.normal(0.0, 0.3, 3))
+        path = branch_path(back[layer, corner] + 0.05 * fall, heading, rng.uniform(0.3, 1.4), 0.25, 3)
+        part.banded(tube(part, path, rng.uniform(0.02, 0.08) * np.array([1.0, 0.5, 0.12]), 4, "root", np.array([0.2, 0.5, 0.8])), path[1] + 0.15 * UP)
+    for _ in range(30):
+        layer, corner = int(rng.integers(1, 4)), int(rng.integers(segments))
+        size = rng.uniform(0.08, 0.25)
+        vertices, triangles = icosphere(1)
+        stone = back[layer, corner] + vertices * size * np.array([1.0, rng.uniform(0.6, 1.0), rng.uniform(0.5, 0.9)])
+        part.banded(part.add(stone, vertices, atlas_uvs(0.5 * (vertices[:, 2] + 1), len(stone), rng.uniform(size=len(stone)) ** 3), triangles, "rock"), stone.mean(0) + 0.15 * UP)
     trunk_start, trunk_end = resting(terrain, (center + 0.2 * fall)[:2], base + fall[:2] * WINDTHROW_LENGTH, 0.27, 0.07, 0.15, center[2])
     first, second, radii = log_body(part, rng, trunk_start, trunk_end, 0.27, 0.07)
     axis = trunk_end - trunk_start
@@ -698,6 +728,55 @@ def shrub(part, rng, base, size):
         center = base + offset + UP * rng.uniform(0.25, 1.0) * size
         rosette(part, rng, center, normalize(UP + rng.normal(0.0, 0.35, 3)), rng.uniform(0.06, 0.1), 5, rng.uniform(), "shrub")
     part.banded(start, base + UP * 1.2 * size)
+
+
+def tuft(part, rng, base, height):
+    count = int(rng.integers(12, 21))
+    azimuth = rng.uniform(0.0, 2 * math.pi, count)
+    lean = rng.uniform(0.1, 0.55, count)[:, None]
+    tall = height * rng.uniform(0.6, 1.1, count)[:, None]
+    width = rng.uniform(0.004, 0.008, count)[:, None]
+    out = np.stack([np.cos(azimuth), np.sin(azimuth), np.zeros(count)], 1)
+    side = np.stack([-np.sin(azimuth), np.cos(azimuth), np.zeros(count)], 1)
+    root = base + out * rng.uniform(0.0, 0.05, (count, 1))
+    middle = root + UP * 0.55 * tall + out * 0.25 * lean * tall
+    tip = root + UP * tall * (1 - 0.35 * lean) + out * lean * tall
+    positions = np.stack([root - side * width, root + side * width, middle - side * 0.7 * width, middle + side * 0.7 * width, tip], 1)
+    normals = np.repeat(normalize(0.4 * out + UP)[:, None, :], 5, axis=1)
+    triangles = (np.array([[0, 1, 3], [0, 3, 2], [2, 3, 4]])[None] + 5 * np.arange(count)[:, None, None]).reshape(-1, 3)
+    start = part.add(positions, normals, atlas_uvs(np.repeat(rng.uniform(size=count), 5), 5 * count, np.tile([0.0, 0.0, 0.55, 0.55, 1.0], count)), triangles, "grass")
+    part.banded(start, base + 0.3 * UP)
+
+
+def cushion(part, rng, base, size):
+    vertices, triangles = icosphere(1)
+    bumps = (rng.uniform(0.05, 0.15, 6) * np.sin(vertices @ normalize(rng.normal(size=(6, 3))).T * rng.uniform(2.0, 6.0, 6))).sum(1)
+    scale = size * np.array([1.0, rng.uniform(0.7, 1.0), rng.uniform(0.25, 0.4)])
+    positions = base + vertices * (1 + bumps)[:, None] * scale - UP * 0.35 * scale[2]
+    normals = vertex_normals(positions, triangles)
+    start = part.add(positions, normals, atlas_uvs(rng.uniform(), len(positions), 0.5 * (normals[:, 2] + 1)), triangles, "moss")
+    part.banded(start, base + UP * (scale[2] + 0.05))
+
+
+def roots(part, rng, terrain, base, radius, count):
+    for k in range(count):
+        length = rng.uniform(0.8, 2.0) * min(radius / 0.22, 1.6)
+        distance = np.linspace(radius * 0.7, length, 5)
+        heading = k * 2 * math.pi / count + rng.uniform(-0.4, 0.4) + rng.uniform(-0.25, 0.25) * distance / length
+        xy = base[:2] + distance[:, None] * np.stack([np.cos(heading), np.sin(heading)], 1)
+        thickness = radius * 0.45 * np.linspace(1.0, 0.15, 5)
+        heights = terrain.height(xy[:, 0], xy[:, 1]) + thickness * rng.uniform(-0.1, 0.35, 5)
+        heights[0] = max(heights[0], base[2] + 0.1)
+        path = np.column_stack([xy, heights])
+        part.banded(tube(part, path, thickness, 6, "root", distance / length), path[2] + 0.2 * UP)
+
+
+def rooted(build, rng, terrain, base, radius):
+    def result():
+        part = build()
+        roots(part, rng, terrain, base, radius, int(rng.integers(3, 7)))
+        return part
+    return result
 
 
 def fallen_branch(part, rng, terrain, x, y):
@@ -784,10 +863,12 @@ def layout(rng, terrain, trail):
         level = detail_level(x, y)
         if tree["species"] == "spruce":
             height = tree["height"]
-            build = lambda base=base, height=height, tree=tree, level=level: spruce(rng, base, height, tree["radius"], height * (rng.uniform(0.3, 0.45) if level == 2 else rng.uniform(0.2, 0.3)), rng.uniform(1.7, 2.5), (3, 4, 7)[level], (0.75, 0.55, 0.42)[level], tree["neighbors"], level == 2)
+            build = lambda base=base, height=height, tree=tree, level=level: spruce(rng, base, height, tree["radius"], height * (rng.uniform(0.3, 0.45) if level == 2 else rng.uniform(0.2, 0.3)), rng.uniform(1.7, 2.5), (3, 4, 10)[level], (0.75, 0.55, 0.5)[level], tree["neighbors"], level == 2)
+            build = rooted(build, rng, terrain, base, tree["radius"]) if level == 2 else build
         elif tree["species"] == "birch":
             height = tree["height"]
             build = lambda base=base, height=height, tree=tree, level=level: birch(rng, base, height, tree["radius"], height * rng.uniform(0.45, 0.6), rng.uniform(2.0, 3.0), level > 0)
+            build = rooted(build, rng, terrain, base, tree["radius"]) if level == 2 else build
         else:
             build = lambda base=base, tree=tree: snag(rng, base, tree["height"], tree["radius"])
         kind = "snag" if tree["species"] == "snag" else "tree"
@@ -797,7 +878,7 @@ def layout(rng, terrain, trail):
         x, y, height = tree["x"], tree["y"], tree["height"]
         base = terrain.point(x, y)
         level = detail_level(x, y)
-        build = lambda base=base, height=height, tree=tree, level=level: spruce(rng, base, height, 0.012 * height + rng.uniform(0.0, 0.02), rng.uniform(0.15, 0.5), 0.17 * height + 0.4, (3, 4, 6)[level], float(np.clip(0.05 * height + 0.12, 0.2, 0.55)) * (1.5, 1.2, 1.0)[level], tree["neighbors"], False)
+        build = lambda base=base, height=height, tree=tree, level=level: spruce(rng, base, height, 0.012 * height + rng.uniform(0.0, 0.02), rng.uniform(0.15, 0.5), 0.17 * height + 0.4, (3, 4, 9)[level], float(np.clip(0.05 * height + 0.12, 0.2, 0.55)) * (1.5, 1.2, 1.0)[level], tree["neighbors"], False)
         kind = "tree" if height >= 3.0 else "sapling"
         items.append((f"{kind}_{names[kind]:03d}", kind, base, build))
         names[kind] += 1
@@ -878,11 +959,15 @@ def layout(rng, terrain, trail):
                 accept = distance > 0.9 and rng.random() < 0.15 + 0.7 * gap_proximity(x, y, distance) and occupancy.fits(x, y, 0.3, margin=0.1)
             elif kind == "shrub":
                 accept = distance > 0.8 and clearing_depth(x, y) < 0.0 and moss(x, y) > 0.52 and occupancy.fits(x, y, 0.15)
-            else:
+            elif kind == "branch":
                 accept = distance > 0.7 and occupancy.fits(x, y, 0.2)
+            elif kind == "grass":
+                accept = rng.random() < (0.9 if clearing_depth(x, y) > -0.5 else 0.5 if 0.75 < distance < 1.5 else 0.01) and occupancy.fits(x, y, 0.1)
+            else:
+                accept = rng.random() < 0.05 + 0.8 * math.exp(-max(float(np.min(np.hypot(positions[:, 0] - x, positions[:, 1] - y))) - 0.4, 0.0) / 0.6) and occupancy.fits(x, y, 0.15)
             if not accept:
                 continue
-            occupancy.add(x, y, {"fern": 0.3, "shrub": 0.15, "branch": 0.2}[kind])
+            occupancy.add(x, y, {"fern": 0.3, "shrub": 0.15, "branch": 0.2, "grass": 0.1, "cushion": 0.15}[kind])
             cell = tuple(min(int((coordinate + HALF_SIZE) // CELL_SIZE), int(2 * HALF_SIZE // CELL_SIZE) - 1) for coordinate in (x, y))
             cells.setdefault((kind == "branch", cell), []).append((kind, x, y))
             placed += 1
@@ -896,8 +981,12 @@ def layout(rng, terrain, trail):
                     fern(part, rng, terrain.point(x, y), rng.uniform(0.45, 0.95))
                 elif kind == "shrub":
                     shrub(part, rng, terrain.point(x, y), rng.uniform(0.2, 0.35))
-                else:
+                elif kind == "branch":
                     fallen_branch(part, rng, terrain, x, y)
+                elif kind == "grass":
+                    tuft(part, rng, terrain.point(x, y), rng.uniform(0.2, 0.5))
+                else:
+                    cushion(part, rng, terrain.point(x, y), rng.uniform(0.15, 0.45))
             return part
 
         items.append((f"{'litter' if litter else 'understory'}_{column}_{row}", "litter" if litter else "understory", origin, build))
@@ -965,7 +1054,7 @@ def bake(rng, parts, terrain):
     points = np.array([point for part in parts for _, _, point in part.bands])
     bands = nearest_factor(light_factor(visibility(bvh, points, AO_PART_RAYS, rng, top)), BAND_FACTORS)
     for (part, start, end), band in zip(banded, bands):
-        part.uvs[start:end, 1] = 1 - (band + 0.5) / BANDS
+        part.uvs[start:end, 1] = band_v(band, part.uvs[start:end, 1])
     tinted = [part for part in parts if part.tint_points]
     points = np.concatenate([np.array(part.tint_points) for part in tinted])
     tint_visibility = visibility(bvh, points, AO_PART_RAYS, rng, top)
@@ -980,9 +1069,27 @@ def bake(rng, parts, terrain):
     return light_factor(visibility(bvh, points, AO_GROUND_RAYS, rng, top)).reshape(AO_GRID_SIZE, AO_GRID_SIZE)
 
 
-def atlas(name, stops, directory):
-    albedo = ramp(np.linspace(0.0, 1.0, ATLAS_WIDTH), stops)
-    return image(name, linear_to_srgb(np.repeat(BAND_FACTORS[:, None, None] * albedo[None], BAND_HEIGHT, axis=0)), directory, True)
+def atlas(name, rng, directory, stops, base_shade=1.0, tip=None, mottling=0.2, tip_along=True, grain=(8, 32), hatch=False):
+    row = np.clip(np.arange(BAND_HEIGHT), BAND_PADDING, BAND_HEIGHT - BAND_PADDING - 1)
+    q = ((row - BAND_PADDING + 0.5) / (BAND_HEIGHT - 2 * BAND_PADDING))[:, None]
+    s = np.linspace(0.0, 1.0, ATLAS_WIDTH)[None, :]
+    albedo = ramp(s, stops) * (base_shade + (1 - base_shade) * q ** 0.8)[..., None]
+    if tip is not None:
+        albedo = lerp(albedo, tip, 0.65 * smoothstep(0.6, 1.0, q) * (smoothstep(0.3, 1.0, s) if tip_along else 1.0))
+    albedo = albedo * (1 - mottling + 2 * mottling * fractal_noise(rng, (BAND_HEIGHT, ATLAS_WIDTH), grain, 2)[row])[..., None]
+    if hatch:
+        phase = (0.5 * np.arange(ATLAS_WIDTH)[None, :] + 0.87 * row[:, None]) / 2.6 + 1.5 * fractal_noise(rng, (BAND_HEIGHT, ATLAS_WIDTH), (4, 16), 2)[row]
+        albedo = albedo * (0.65 + 0.7 * (0.5 + 0.5 * np.cos(2 * math.pi * phase)) ** 1.5)[..., None]
+    return image(name, linear_to_srgb(np.concatenate([factor * albedo for factor in BAND_FACTORS])), directory, True)
+
+
+def sky_lights():
+    directions = normalize(np.array([[math.cos(math.radians(elevation)) * math.cos(azimuth), math.cos(math.radians(elevation)) * math.sin(azimuth), math.sin(math.radians(elevation))] for ring, (elevation, count) in enumerate(SKY_RINGS) for azimuth in (np.arange(count) + 0.5 * ring) * 2 * math.pi / count]))
+    elevation, azimuth = np.meshgrid(np.linspace(0.0, math.pi / 2, 91)[:-1] + math.pi / 360, np.linspace(0.0, 2 * math.pi, 361)[:-1])
+    samples = np.stack([np.cos(elevation) * np.cos(azimuth), np.cos(elevation) * np.sin(azimuth), np.sin(elevation)], -1).reshape(-1, 3)
+    radiance = ((1 + 2 * np.sin(elevation)) / 3 * np.cos(elevation)).ravel()
+    weights = np.bincount(np.argmax(samples @ directions.T, axis=1), radiance, len(directions))
+    return directions, weights * (1 - SKY_AMBIENT) * SKY_BRIGHTNESS * math.pi / (weights * np.maximum(directions[:, 2], 0.0)).sum()
 
 
 def bark_texture(rng, kind, directory):
@@ -991,25 +1098,30 @@ def bark_texture(rng, kind, directory):
     shape = (rows, columns)
     base_noise = fractal_noise(rng, shape, (40, 8), 3)
     if kind == "spruce":
-        plates = fractal_noise(rng, shape, (150, 20), 3)
-        cracks = smoothstep(0.42, 0.3, fractal_noise(rng, shape, (60, 28), 2))
-        color = ramp(plates, ((0.0, (0.07, 0.055, 0.045)), (1.0, (0.15, 0.115, 0.09)))) * (1 - 0.5 * cracks)[..., None]
-        color = lerp(color, color * np.array([1.25, 0.95, 0.8]), smoothstep(8.0, 18.0, height) * np.ones(shape))
+        plates = fractal_noise(rng, shape, (500, 48), 3)
+        cracks = smoothstep(0.42, 0.3, fractal_noise(rng, shape, (240, 56), 2))
+        color = ramp(plates, ((0.0, (0.06, 0.052, 0.045)), (0.6, (0.12, 0.1, 0.082)), (1.0, (0.17, 0.15, 0.125)))) * (1 - 0.55 * cracks)[..., None]
+        color = lerp(color, color * np.array([1.3, 0.95, 0.78]), smoothstep(8.0, 18.0, height) * np.ones(shape))
         lichen = smoothstep(0.62, 0.7, base_noise) * smoothstep(0.5, 2.0, height) * (1 - smoothstep(8.0, 14.0, height))
         color = lerp(color, (0.15, 0.16, 0.12), 0.6 * lichen)
+        relief = 0.006 * plates - 0.008 * cracks
     elif kind == "birch":
         white = np.array([0.52, 0.5, 0.46]) * (0.9 + 0.15 * fractal_noise(rng, shape, (80, 10), 2))[..., None]
-        marks = np.maximum(smoothstep(0.8, 0.86, periodic_noise(rng, shape, (700, 10))), smoothstep(0.74, 0.8, fractal_noise(rng, shape, (120, 6), 3)))
-        color = lerp(white, (0.045, 0.04, 0.035), marks)
+        marks = np.maximum(smoothstep(0.8, 0.86, periodic_noise(rng, shape, (700, 10))), smoothstep(0.78, 0.83, fractal_noise(rng, shape, (220, 12), 3)))
+        color = lerp(white, (0.03, 0.028, 0.026), marks)
         rough = lerp(np.full(shape + (3,), 0.06), (0.3, 0.29, 0.27), smoothstep(0.6, 0.7, fractal_noise(rng, shape, (30, 40), 3)))
-        color = lerp(color, rough, smoothstep(2.4, 0.4, height + 1.2 * (base_noise - 0.5)))
+        base = smoothstep(2.4, 0.4, height + 1.2 * (base_noise - 0.5))
+        color = lerp(color, rough, base)
+        relief = -0.002 * marks + 0.01 * base * fractal_noise(rng, shape, (60, 30), 3)
     else:
-        wood = ramp(fractal_noise(rng, shape, (12, 40), 3), ((0.0, (0.15, 0.14, 0.125)), (1.0, (0.27, 0.26, 0.235))))
-        color = lerp(wood, (0.09, 0.07, 0.055), smoothstep(0.55, 0.62, base_noise))
+        grain = fractal_noise(rng, shape, (12, 40), 3)
+        remnants = smoothstep(0.6, 0.66, fractal_noise(rng, shape, (160, 24), 3))
+        color = lerp(ramp(grain, ((0.0, (0.15, 0.14, 0.125)), (1.0, (0.27, 0.26, 0.235)))), (0.08, 0.065, 0.052), remnants)
+        relief = 0.004 * grain + 0.005 * remnants
     moss = smoothstep(1.1, 0.2, height + 0.6 * (fractal_noise(rng, shape, (24, 6), 2) - 0.5))
     color = lerp(color, (0.05, 0.08, 0.022), 0.9 * moss)
     profile = 0.6 + 0.4 * smoothstep(0.0, 10.0, height)
-    return image(f"bark_{kind}", linear_to_srgb(color * profile[..., None] * TRUNK_FACTOR_MAX), directory, True)
+    return image(f"bark_{kind}", linear_to_srgb(color * profile[..., None] * TRUNK_FACTOR_MAX), directory, True), normal_map(f"bark_{kind}_normal", relief + 0.006 * moss, 0.012, BARK_HEIGHT_SPAN / rows, directory)
 
 
 def log_texture(rng, directory):
@@ -1018,8 +1130,10 @@ def log_texture(rng, directory):
     bark = ramp(fractal_noise(rng, shape, (40, 16), 3), ((0.0, (0.06, 0.05, 0.04)), (1.0, (0.12, 0.095, 0.075))))
     color = lerp(bark, (0.2, 0.16, 0.11), smoothstep(0.6, 0.66, fractal_noise(rng, shape, (20, 12), 3)))
     moss = smoothstep(0.3, 0.16, np.abs(around - 0.5) + 0.08 * (fractal_noise(rng, shape, (24, 12), 2) - 0.5))
-    color = lerp(color, ramp(fractal_noise(rng, shape, (60, 30), 2), ((0.0, (0.045, 0.075, 0.02)), (1.0, (0.08, 0.1, 0.03)))), moss)
-    return image("log_bark", linear_to_srgb(color * TRUNK_FACTOR_MAX), directory, True)
+    tufts = fractal_noise(rng, shape, (60, 30), 2)
+    color = lerp(color, ramp(tufts, ((0.0, (0.045, 0.075, 0.02)), (1.0, (0.08, 0.1, 0.03)))), moss)
+    relief = 0.005 * fractal_noise(rng, shape, (40, 16), 2) + 0.012 * moss * tufts
+    return image("log_bark", linear_to_srgb(color * TRUNK_FACTOR_MAX), directory, True), normal_map("log_bark_normal", relief, 0.01, LOG_TEXTURE_LENGTH / shape[0], directory)
 
 
 def ground_texture(rng, terrain, light, directory):
@@ -1032,18 +1146,27 @@ def ground_texture(rng, terrain, light, directory):
     broad = fractal_noise(rng, shape, (8, 8), 4)
     patches = fractal_noise(rng, shape, (14, 14), 4)
     fine = fractal_noise(rng, shape, (256, 256), 2)
-    grain = fractal_noise(rng, shape, (1024, 1024), 1)
+    needles = fractal_noise(rng, shape, (1024, 1024), 2)
+    clumps = fractal_noise(rng, shape, (512, 512), 2)
+    blades = fractal_noise(rng, shape, (2048, 256), 2)
     edge = trail_distance + 0.25 * (fine - 0.5)
-    color = ramp(broad, ((0.0, (0.055, 0.038, 0.024)), (0.5, (0.075, 0.05, 0.03)), (1.0, (0.095, 0.065, 0.04))))
-    moss = smoothstep(0.5, 0.6, patches) * smoothstep(TRAIL_HALF_WIDTH, TRAIL_HALF_WIDTH + 1.0, edge)
-    color = lerp(color, ramp(fine, ((0.0, (0.035, 0.06, 0.017)), (1.0, (0.06, 0.09, 0.025)))), moss)
-    trail_weight = 1 - smoothstep(TRAIL_HALF_WIDTH - 0.2, TRAIL_HALF_WIDTH + 0.25, edge)
-    color = lerp(color, lerp(np.full(shape + (3,), (0.12, 0.095, 0.07)), (0.09, 0.07, 0.05), smoothstep(0.0, 0.5, trail_distance)), trail_weight)
-    grass = ramp(fractal_noise(rng, shape, (64, 64), 3), ((0.0, (0.05, 0.075, 0.02)), (0.6, (0.07, 0.09, 0.025)), (1.0, (0.11, 0.1, 0.045))))
-    color = lerp(color, grass, smoothstep(-1.0, 1.5, clearing + 1.5 * (broad - 0.5)) * (1 - trail_weight))
-    color = lerp(color, (0.05, 0.035, 0.025), pit)
-    color = color * (0.75 + 0.35 * fine + 0.2 * grain)[..., None] * upsample(light, size)[..., None]
-    return image("ground", linear_to_srgb(color), directory, True)
+    litter = ramp(broad, ((0.0, (0.05, 0.034, 0.022)), (0.5, (0.07, 0.047, 0.03)), (1.0, (0.09, 0.062, 0.038)))) * (0.65 + 0.7 * needles)[..., None]
+    litter = lerp(litter, (0.13, 0.09, 0.055), 0.6 * smoothstep(0.62, 0.75, needles))
+    moss = smoothstep(0.48, 0.58, patches) * smoothstep(TRAIL_HALF_WIDTH, TRAIL_HALF_WIDTH + 1.0, edge)
+    color = lerp(litter, ramp(clumps, ((0.0, (0.025, 0.045, 0.012)), (0.5, (0.05, 0.085, 0.02)), (1.0, (0.09, 0.13, 0.03)))), moss)
+    trail = 1 - smoothstep(TRAIL_HALF_WIDTH - 0.2, TRAIL_HALF_WIDTH + 0.25, edge)
+    pebbles = smoothstep(0.72, 0.78, needles) * smoothstep(0.55, 0.6, clumps)
+    soil = lerp(np.full(shape + (3,), (0.11, 0.088, 0.064)), (0.08, 0.062, 0.045), smoothstep(0.0, 0.5, trail_distance)) * (0.85 + 0.3 * clumps)[..., None]
+    color = lerp(color, lerp(soil, (0.17, 0.16, 0.145), pebbles), trail)
+    grass = smoothstep(-1.0, 1.5, clearing + 1.5 * (broad - 0.5)) * (1 - trail)
+    color = lerp(color, ramp(blades, ((0.0, (0.035, 0.06, 0.015)), (0.55, (0.07, 0.1, 0.025)), (0.85, (0.11, 0.11, 0.045)), (1.0, (0.15, 0.13, 0.06)))), grass)
+    color = lerp(color, (0.04, 0.028, 0.02), pit)
+    color = color * (0.85 + 0.3 * fine)[..., None] * upsample(light, size)[..., None]
+    relief = 0.004 * needles + 0.006 * fine + 0.02 * moss * clumps + trail * (0.008 * pebbles - 0.004 * needles) + 0.006 * grass * blades
+    scale = size // GROUND_NORMAL_SIZE
+    relief = relief.reshape(GROUND_NORMAL_SIZE, scale, GROUND_NORMAL_SIZE, scale).mean((1, 3))
+    texel = 2 * HALF_SIZE / GROUND_NORMAL_SIZE
+    return image("ground", linear_to_srgb(color), directory, True, JPEG_QUALITY), normal_map("ground_normal", relief, texel, texel, directory, JPEG_QUALITY)
 
 
 def backdrop_texture(rng, directory):
@@ -1055,10 +1178,16 @@ def backdrop_texture(rng, directory):
     understorey = lerp(np.full(shape + (3,), (0.016, 0.014, 0.012)), (0.05, 0.045, 0.038), trunks)
     color = lerp(understorey, crowns, smoothstep(7.0 + 6.0 * fractal_noise(rng, shape, (4, 40), 2), 13.0, height))
     color = lerp(color, (0.02, 0.035, 0.014), 0.7 * smoothstep(0.55, 0.65, fractal_noise(rng, shape, (8, 48), 3)) * (1 - smoothstep(3.0, 8.0, height)))
-    return image("backdrop", linear_to_srgb(color), directory, True)
+    return image("backdrop", linear_to_srgb(lerp(color, (0.1, 0.12, 0.13), 0.25)), directory, True)
 
 
-def material(name, texture, roughness, tint=1.0):
+def normal_map(name, relief, column_size, row_size, directory, quality=None):
+    along = (np.roll(relief, -1, axis=1) - np.roll(relief, 1, axis=1)) / (2 * column_size)
+    upward = (np.roll(relief, 1, axis=0) - np.roll(relief, -1, axis=0)) / (2 * row_size)
+    return image(name, 0.5 + 0.5 * normalize(np.stack([-along, -upward, np.ones_like(relief)], -1)), directory, False, quality)
+
+
+def material(name, texture, roughness, tint=1.0, normal=None):
     result = bpy.data.materials.new(name)
     nodes = result.node_tree.nodes
     links = result.node_tree.links
@@ -1075,27 +1204,37 @@ def material(name, texture, roughness, tint=1.0):
         links.new(texture_node.outputs["Color"], mix.inputs[6])
         mix.inputs[7].default_value = (tint, tint, tint, 1.0)
         links.new(mix.outputs[2], shader.inputs["Base Color"])
+    if normal is not None:
+        normal_texture = nodes.new("ShaderNodeTexImage")
+        normal_texture.image = normal
+        normal_node = nodes.new("ShaderNodeNormalMap")
+        links.new(normal_texture.outputs["Color"], normal_node.inputs["Color"])
+        links.new(normal_node.outputs["Normal"], shader.inputs["Normal"])
     shader.inputs["Roughness"].default_value = roughness
     shader.inputs["Metallic"].default_value = 0.0
     return result
 
 
 def materials(rng, terrain, light, directory):
+    ground = ground_texture(rng, terrain, light, directory)
     table = {
-        "ground": material("ground", ground_texture(rng, terrain, light, directory), 0.95),
-        "needles": material("needles", atlas("needles", ((0.0, (0.022, 0.028, 0.014)), (0.45, (0.028, 0.05, 0.02)), (0.85, (0.04, 0.075, 0.025)), (1.0, (0.065, 0.11, 0.03))), directory), 0.7),
-        "leaves": material("leaves", atlas("leaves", ((0.0, (0.05, 0.085, 0.02)), (0.5, (0.075, 0.12, 0.03)), (0.85, (0.1, 0.15, 0.035)), (1.0, (0.14, 0.16, 0.04))), directory), 0.6),
-        "fern": material("fern", atlas("fern", ((0.0, (0.06, 0.07, 0.025)), (0.3, (0.06, 0.11, 0.025)), (1.0, (0.09, 0.15, 0.035))), directory), 0.7),
-        "shrub": material("shrub", atlas("shrub", ((0.0, (0.03, 0.065, 0.018)), (0.8, (0.055, 0.1, 0.028)), (0.9, (0.07, 0.06, 0.03)), (1.0, (0.09, 0.045, 0.03))), directory), 0.7),
-        "deadwood": material("deadwood", atlas("deadwood", ((0.0, (0.09, 0.075, 0.06)), (1.0, (0.13, 0.11, 0.09))), directory), 0.95),
-        "rock": material("rock", atlas("rock", ((0.0, (0.05, 0.045, 0.04)), (0.3, (0.13, 0.13, 0.12)), (0.55, (0.19, 0.19, 0.18)), (0.8, (0.15, 0.155, 0.14)), (0.88, (0.07, 0.1, 0.03)), (1.0, (0.055, 0.085, 0.025))), directory), 0.85),
+        "ground": material("ground", ground[0], 0.95, normal=ground[1]),
+        "grass": material("grass", atlas("grass", rng, directory, ((0.0, (0.04, 0.075, 0.018)), (0.6, (0.07, 0.11, 0.025)), (0.85, (0.12, 0.13, 0.04)), (1.0, (0.17, 0.15, 0.07))), 0.35, None, 0.15), 0.85),
+        "moss": material("moss", atlas("moss", rng, directory, ((0.0, (0.035, 0.065, 0.015)), (0.6, (0.06, 0.1, 0.02)), (1.0, (0.1, 0.14, 0.03))), 0.55, None, 0.35), 0.95),
+        "root": material("root", atlas("root", rng, directory, ((0.0, (0.075, 0.06, 0.045)), (1.0, (0.1, 0.085, 0.065))), 0.75, (0.05, 0.085, 0.02), 0.3, False), 0.95),
+        "needles": material("needles", atlas("needles", rng, directory, ((0.0, (0.02, 0.026, 0.015)), (0.45, (0.03, 0.05, 0.024)), (1.0, (0.042, 0.072, 0.03))), 0.4, (0.1, 0.15, 0.045), 0.38, grain=(12, 48), hatch=True), 0.92),
+        "leaves": material("leaves", atlas("leaves", rng, directory, ((0.0, (0.05, 0.085, 0.02)), (0.5, (0.075, 0.12, 0.03)), (0.85, (0.1, 0.15, 0.035)), (1.0, (0.14, 0.16, 0.04))), 0.5, (0.16, 0.2, 0.05), 0.25), 0.8),
+        "fern": material("fern", atlas("fern", rng, directory, ((0.0, (0.06, 0.07, 0.025)), (0.3, (0.06, 0.11, 0.025)), (1.0, (0.09, 0.15, 0.035))), 0.55, (0.12, 0.18, 0.045), 0.2, hatch=True), 0.85),
+        "shrub": material("shrub", atlas("shrub", rng, directory, ((0.0, (0.03, 0.065, 0.018)), (0.8, (0.055, 0.1, 0.028)), (0.9, (0.07, 0.06, 0.03)), (1.0, (0.09, 0.045, 0.03))), 0.5, None, 0.25), 0.85),
+        "deadwood": material("deadwood", atlas("deadwood", rng, directory, ((0.0, (0.09, 0.075, 0.06)), (1.0, (0.13, 0.11, 0.09)))), 0.95),
+        "rock": material("rock", atlas("rock", rng, directory, ((0.0, (0.05, 0.045, 0.04)), (0.3, (0.13, 0.13, 0.12)), (0.55, (0.19, 0.19, 0.18)), (0.8, (0.15, 0.155, 0.14)), (0.88, (0.07, 0.1, 0.03)), (1.0, (0.055, 0.085, 0.025))), 0.7, (0.22, 0.24, 0.2), 0.3), 0.85),
         "backdrop": material("backdrop", backdrop_texture(rng, directory), 0.95),
-        "soil": material("soil", atlas("soil", ((0.0, (0.03, 0.022, 0.016)), (0.7, (0.055, 0.04, 0.028)), (1.0, (0.08, 0.06, 0.04))), directory), 0.95),
+        "soil": material("soil", atlas("soil", rng, directory, ((0.0, (0.045, 0.033, 0.023)), (0.7, (0.085, 0.062, 0.042)), (1.0, (0.12, 0.09, 0.06))), mottling=0.35), 0.95),
     }
     textures = {"bark_spruce": bark_texture(rng, "spruce", directory), "bark_birch": bark_texture(rng, "birch", directory), "bark_snag": bark_texture(rng, "snag", directory), "log_bark": log_texture(rng, directory)}
-    for name, texture in textures.items():
+    for name, (texture, normal) in textures.items():
         for index, factor in enumerate(TINT_FACTORS):
-            table[f"{name}_{index}"] = material(f"{name}_{index}", texture, 0.95, float(factor / TRUNK_FACTOR_MAX))
+            table[f"{name}_{index}"] = material(f"{name}_{index}", texture, 0.95, float(factor / TRUNK_FACTOR_MAX), normal)
     return table
 
 
@@ -1133,15 +1272,25 @@ def build_scene(rng, directory):
     table = materials(rng, terrain, light, directory)
     for name, segmentation_class, origin, part in objects:
         add_object(name, part, segmentation_class, origin, table)
-    for index, (to_light, strength) in enumerate(LIGHTS):
+    for index, (to_light, strength) in enumerate(zip(*sky_lights())):
         sun = bpy.data.lights.new(f"sky_light_{index}", type="SUN")
-        sun.energy = strength
+        sun.energy = float(strength)
+        sun.color = SKY_TINT
         emitter = bpy.data.objects.new(f"sky_light_{index}", sun)
         emitter.rotation_euler = Vector(to_light).normalized().to_track_quat("Z", "Y").to_euler()
         bpy.context.scene.collection.objects.link(emitter)
         emitter["rl_tools"] = {"segmentation_class": 0}
+    # the sun is five point lights far enough away to be parallel, spread over its disc so their single shadow rays soften the sunflecks; HyperLux traces these shadows only in VeryHigh, where the baked sky occlusion still dims the sunflecks under the canopy
+    sun = bpy.data.lights.new("sun", type="POINT")
+    sun.energy = SUN_IRRADIANCE * SUN_DISTANCE ** 2 / 5
+    sun.color = SUN_COLOR
+    for index, (elevation, azimuth) in enumerate([(0.0, 0.0)] + [(SUN_SPREAD * math.sin(angle), SUN_SPREAD * math.cos(angle) / math.cos(SUN_ELEVATION)) for angle in np.arange(4) * math.pi / 2]):
+        emitter = bpy.data.objects.new(f"sun_{index}", sun)
+        emitter.location = tuple(SUN_DISTANCE * np.array([math.cos(SUN_ELEVATION + elevation) * math.cos(SUN_AZIMUTH + azimuth), math.cos(SUN_ELEVATION + elevation) * math.sin(SUN_AZIMUTH + azimuth), math.sin(SUN_ELEVATION + elevation)]))
+        bpy.context.scene.collection.objects.link(emitter)
+        emitter["rl_tools"] = {"segmentation_class": 0}
     bpy.context.scene["rl_tools"] = {
-        "environment": {"mode": "solid", "ambient": list(AMBIENT), "background": list(SKY)},
+        "environment": {"mode": "solid", "ambient": [bounce + SKY_AMBIENT * SKY_BRIGHTNESS * tint for bounce, tint in zip(BOUNCE, SKY_TINT)], "background": list(SKY)},
         "segmentation": {"taxonomy": SEGMENTATION_TAXONOMY, "classes": {name: index for index, name in enumerate(SEGMENTATION_CLASSES)}},
     }
     # the loader reads spawn regions only in HSSD's Y-up region schema; terrain-following cells keep free-space spawns on the core floor below the canopy even for single-probe scans, which cannot tell under the ground from under the canopy
