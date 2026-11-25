@@ -22,7 +22,7 @@ from .camera import ImageObservation, camera_config_header, validate_observation
 from hyperlux._output_buffers import OutputCollection
 from . import _components
 from ._control import ACTUATIONS, CONTROLS, validate_control
-from ._parameters import resolve
+from ._parameters import merge, resolve
 
 PRESETS = {"crazyflie": 0, "x500_fpv": 1, "x500_fpv_imu": 2}
 SELF_VISIBLE_PRESETS = ("x500_fpv", "x500_fpv_imu")
@@ -246,7 +246,9 @@ class HyperDrone:
     {partial dict}}. The asset is the body/prop_* GLB rendered into the instance's cameras
     (required per entry when the compiled world is SELF_VISIBLE, rejected otherwise); the parameters are merged
     over the shared constructor base (see parameters) and may only touch what varies per drone: dynamics.dynamics
-    (a "model" key loads an l2f registry entry), dynamics.imu, dynamics.ideal_rates and cameras. The same GLB may appear
+    (a "model" key loads an l2f registry entry), dynamics.imu, dynamics.ideal_rates and cameras. The shutter fraction
+    and brightness scale are not drone parameters: they belong to each instance and are shared by all of its cameras
+    (see instance_parameters). The same GLB may appear
     in several entries; distinct GLBs load once and need the same part count (the body swaps in
     place at reset). The table holds at most max_drone_types entries. drone_asset=X is the one-entry
     table [{"asset": X}]; without either, the table is the nominal drone.
@@ -281,6 +283,8 @@ class HyperDrone:
             unknown = sorted(set(entry) - {"asset", "parameters"})
             if unknown:
                 raise ValueError(f"hyperdrone: unknown drone entry keys {unknown} (asset, parameters)")
+        if any("render" in (overrides or {}) for overrides in [parameters] + [entry.get("parameters") for entry in drones]):
+            raise ValueError("hyperdrone: render parameters belong to each instance's episode, not to parameters= or drones=; set them through set_instance_parameters")
         self._module = jit.module(component(), self.config)
         self._synchronized_resets = self._module.synchronized_resets
         self.control = self._module.control
@@ -366,11 +370,11 @@ class HyperDrone:
         return self._named_cameras(json.loads(self._environment.drones()))
 
     def instance_parameters(self):
-        """Current episode parameters, one dict per instance. Single-agent entries use the parameters schema plus "drone", the model index; multi-agent entries contain "agents", a list of these dicts in agent order."""
+        """Current episode parameters, one dict per instance. Single-agent entries use the parameters schema plus "drone", the model index; multi-agent entries contain "agents", a list of these dicts in agent order. Every entry also holds "render", the instance's render parameters, which all of its cameras share: "shutter_fraction" scales the motion-blur window (the last physics step; drawn at reset from the specification's range, without effect unless motion blur is compiled in) and "brightness_scale" multiplies the rendered radiance."""
         return self._named_cameras(json.loads(self._environment.instance_parameters()))
 
     def set_instance_parameters(self, overrides, mask=None):
-        """Overrides current parameters until reset: one dict for all selected instances or a list with one dict per selected instance. Multi-agent dicts contain "agents", one override dict per agent; use {} to keep an agent unchanged. Per-agent keys are dynamics.dynamics, dynamics.imu, dynamics.ideal_rates, cameras and "drone". cameras maps mount names to partial overrides. Switching "drone" starts from that table entry's nominal before merging other overrides. Integration and other shared settings belong in constructor parameters=. Rotor overrides must preserve each rotor's XY quadrant and spin direction."""
+        """Overrides current parameters until reset: one dict for all selected instances or a list with one dict per selected instance. Multi-agent dicts contain "agents", one override dict per agent; use {} to keep an agent unchanged. Per-agent keys are dynamics.dynamics, dynamics.imu, dynamics.ideal_rates, cameras and "drone". cameras maps mount names to partial overrides. Switching "drone" starts from that table entry's nominal before merging other overrides. Integration and other shared settings belong in constructor parameters=. Rotor overrides must preserve each rotor's XY quadrant and spin direction. "render" overrides the instance's render parameters (see instance_parameters): shutter_fraction in [0, 1], brightness_scale finite and positive; in multi-agent dicts it sits next to "agents", which may then be omitted."""
         mask = self._host_mask(mask)
         selected = np.flatnonzero(mask)
         if isinstance(overrides, dict):
@@ -381,13 +385,17 @@ class HyperDrone:
         drones = self.drones
         merged = []
         for instance_i, instance_overrides in zip(selected, overrides):
+            if not isinstance(instance_overrides, dict):
+                raise ValueError("hyperdrone: each instance override must be a dict")
+            instance_overrides = dict(instance_overrides)
+            render = self._resolve_render(current[instance_i]["render"], instance_overrides.pop("render", {}))
             if self.num_agents == 1:
                 per_agent_overrides = [instance_overrides]
-                agents = [current[instance_i]]
+                agents = [{key: value for key, value in current[instance_i].items() if key != "render"}]
             else:
-                if not isinstance(instance_overrides, dict) or set(instance_overrides) != {"agents"}:
-                    raise ValueError("hyperdrone: multi-agent overrides need an 'agents' list")
-                per_agent_overrides = instance_overrides["agents"]
+                if set(instance_overrides) - {"agents"}:
+                    raise ValueError("hyperdrone: multi-agent overrides need an 'agents' list (and optionally 'render')")
+                per_agent_overrides = instance_overrides.get("agents", [{}] * self.num_agents)
                 if not isinstance(per_agent_overrides, (list, tuple)) or len(per_agent_overrides) != self.num_agents:
                     raise ValueError(f"hyperdrone: provide {self.num_agents} agent overrides per instance")
                 agents = current[instance_i]["agents"]
@@ -407,8 +415,13 @@ class HyperDrone:
                 agent_parameters = self._resolve(base, agent_overrides)
                 self._check_rotor_layout(drones[agent_parameters["drone"]]["parameters"], agent_parameters)
                 updated.append(agent_parameters)
-            merged.append(updated[0] if self.num_agents == 1 else {"agents": updated})
+            merged.append({**updated[0], "render": render} if self.num_agents == 1 else {"agents": updated, "render": render})
         self._environment.set_instance_parameters(mask, json.dumps(self._indexed_cameras(merged)))
+
+    def _resolve_render(self, current, overrides):
+        if self.config.task == "target_frame" and isinstance(overrides, dict) and "brightness_scale" in overrides:
+            raise ValueError("hyperdrone: task 'target_frame' takes each episode's brightness from its target setup")
+        return merge(current, overrides, "render.")  # unknown keys and shapes; the native side checks the ranges
 
     def _check_rotor_layout(self, nominal, parameters):
         if not self.self_visible:

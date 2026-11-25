@@ -301,6 +301,39 @@ namespace HYPERLUX_MODULE_NAME {
         }
     }
 
+    // an instance's render parameters: group-level values shared by all of its cameras (see
+    // GroupParameters), kept apart from the per-agent dynamics and cameras
+    std::string render_to_json(const typename WORLD::Parameters& instance){
+        return nlohmann::json{{"shutter_fraction", instance.shutter_fraction}, {"brightness_scale", instance.brightness_scale}}.dump();
+    }
+    void render_from_json(const nlohmann::json& render, typename WORLD::Parameters& instance){
+        if(!render.is_object()){
+            throw std::invalid_argument("hyperdrone: render parameters must be a mapping");
+        }
+        for(const auto& item : render.items()){
+            if(item.key() != "shutter_fraction" && item.key() != "brightness_scale"){
+                throw std::invalid_argument("hyperdrone: unknown render parameter '" + item.key() + "' (brightness_scale, shutter_fraction)");
+            }
+            if(!item.value().is_number()){
+                throw std::invalid_argument("hyperdrone: render parameter '" + item.key() + "' must be a number");
+            }
+        }
+        if(render.contains("shutter_fraction")){
+            const T value = render.at("shutter_fraction").get<T>();
+            if(!finite(&value, 1) || value < 0 || value > 1){
+                throw std::invalid_argument("hyperdrone: render shutter_fraction must be in [0, 1]");
+            }
+            instance.shutter_fraction = value;
+        }
+        if(render.contains("brightness_scale")){
+            const T value = render.at("brightness_scale").get<T>();
+            if(!finite(&value, 1) || value <= 0){
+                throw std::invalid_argument("hyperdrone: render brightness_scale must be finite and positive");
+            }
+            instance.brightness_scale = value;
+        }
+    }
+
     template <typename WORLD_TYPE, typename = void>
     struct HasGateAssetPath { static constexpr bool VALUE = false; };
     template <typename WORLD_TYPE>
@@ -502,16 +535,22 @@ namespace HYPERLUX_MODULE_NAME {
         std::string value = "[";
         for(TI instance_i = 0; instance_i < TOTAL; instance_i++){
             const auto& instance = rlt::get_ref(impl->host(), parameters, instance_i);
+            const std::string render = render_to_json(instance);
             value += instance_i > 0 ? ", " : "";
             if constexpr (WORLD::N_AGENTS > 1){
                 value += "{\"agents\": [";
             }
             for(TI agent_i = 0; agent_i < WORLD::N_AGENTS; agent_i++){
                 const auto& agent = instance.agents[agent_i];
-                value += (agent_i > 0 ? ", " : "") + parameters_to_json(*impl, agent.dynamics, agent.cameras, agent.drone);
+                std::string agent_json = parameters_to_json(*impl, agent.dynamics, agent.cameras, agent.drone);
+                if constexpr (WORLD::N_AGENTS == 1){
+                    agent_json.pop_back();  // the flat single-agent entry carries "render" next to its agent keys
+                    agent_json += ", \"render\": " + render + "}";
+                }
+                value += (agent_i > 0 ? ", " : "") + agent_json;
             }
             if constexpr (WORLD::N_AGENTS > 1){
-                value += "]}";
+                value += "], \"render\": " + render + "}";
             }
         }
         value += "]";
@@ -554,6 +593,9 @@ namespace HYPERLUX_MODULE_NAME {
                             throw std::invalid_argument("hyperdrone: rotor_positions must define a finite positive wheelbase and visual scale");
                         }
                     }
+                }
+                if(entry.contains("render")){
+                    render_from_json(entry.at("render"), updated.back());
                 }
             }
         }

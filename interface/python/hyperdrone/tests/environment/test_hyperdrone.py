@@ -28,6 +28,11 @@ def float32(value):
     return value
 
 
+def without_render(parameters):
+    """instance_parameters() entries without the per-instance "render" block, to compare them with drone nominals."""
+    return [{key: value for key, value in entry.items() if key != "render"} for entry in parameters]
+
+
 def pinned_parameters(env, drone, pose):
     """A replayed agent flies its drone-table nominal with the pose pinned as the initialization center."""
     nominal = copy.deepcopy(env.drones[drone]["parameters"])
@@ -355,11 +360,12 @@ def test_instance_parameters(scene_directory):
         nominal = env.parameters
         flying_nominal = {**nominal, "drone": 0}
         current = env.instance_parameters()
-        assert current == [flying_nominal] * env.total_instances
+        assert without_render(current) == [flying_nominal] * env.total_instances
+        assert all(set(entry["render"]) == {"shutter_fraction", "brightness_scale"} for entry in current)
         mass = nominal["dynamics"]["dynamics"]["mass"]
         env.set_instance_parameters({"dynamics": {"dynamics": {"mass": 3 * mass}}, "cameras": {"front": {"fov": 30}}}, mask=np.array([1, 0], dtype=np.uint8))
         updated = env.instance_parameters()
-        assert updated[1] == flying_nominal
+        assert updated[1] == current[1]
         assert updated[0]["dynamics"]["dynamics"]["mass"] == pytest.approx(3 * mass)
         assert updated[0]["cameras"]["front"]["fov"] == 30
 
@@ -377,7 +383,7 @@ def test_instance_parameters(scene_directory):
         assert not np.array_equal(states[0][0], states[1][0])
 
         env.reset(all_instances)
-        assert env.instance_parameters() == [flying_nominal] * env.total_instances
+        assert without_render(env.instance_parameters()) == [flying_nominal] * env.total_instances
         env.set_instance_parameters([{"cameras": {"front": {"fov": 50}}}, {"dynamics": {"dynamics": {"model": "x500"}}}])
         updated = env.instance_parameters()
         assert updated[0]["cameras"]["front"]["fov"] == 50
@@ -386,9 +392,44 @@ def test_instance_parameters(scene_directory):
             env.set_instance_parameters({"dynamics": {"integration": {"dt": 0.1}}})
         with pytest.raises(ValueError, match="overrides for"):
             env.set_instance_parameters([{}])
+
+        # render parameters: per instance, next to the agent keys, merged like them
+        before = env.instance_parameters()
+        frame = env.observe()[0].copy()
+        env.set_instance_parameters({"render": {"brightness_scale": 0.25}}, mask=[True, False])
+        after = env.instance_parameters()
+        assert after[0]["render"] == {**before[0]["render"], "brightness_scale": 0.25}
+        assert without_render(after) == without_render(before) and after[1] == before[1]
+        assert env.observe()[0].mean() < frame.mean()  # the radiance is scaled
+        env.set_instance_parameters([{"render": {"shutter_fraction": 0.0}}, {"render": {"shutter_fraction": 0.5}, "cameras": {"front": {"fov": 40}}}])
+        after = env.instance_parameters()
+        assert [entry["render"]["shutter_fraction"] for entry in after] == [0.0, 0.5]
+        assert after[0]["render"]["brightness_scale"] == 0.25 and after[1]["cameras"]["front"]["fov"] == 40
+        for render, message in (({"shutter_fraction": 1.5}, "shutter_fraction must be in"), ({"shutter_fraction": -0.1}, "shutter_fraction must be in"),
+                                ({"brightness_scale": 0}, "brightness_scale must be finite and positive"),
+                                ({"exposure": 1}, "unknown parameter"), ({"shutter_fraction": [0.5]}, "must have shape"),
+                                ([0.5], "must be a mapping")):
+            with pytest.raises(ValueError, match=message):
+                env.set_instance_parameters({"render": render})
+            assert env.instance_parameters() == after
+        native = env._indexed_cameras(copy.deepcopy(after))
+        native[1]["render"]["shutter_fraction"] = 2.0
+        with pytest.raises(ValueError, match="shutter_fraction must be in"):
+            env._environment.set_instance_parameters(np.ones(env.total_instances, dtype=bool), json.dumps(native))
+        assert env.instance_parameters() == after
+        env.reset(all_instances)
+        assert env.instance_parameters()[0]["render"]["brightness_scale"] != 0.25  # overrides last until the next reset
     finally:
         env.close()
         reference.close()
+
+
+@pytest.mark.parametrize("where", ["parameters", "drones"])
+def test_render_parameters_are_per_instance(where):
+    render = {"render": {"shutter_fraction": 0.5}}
+    arguments = {"parameters": render} if where == "parameters" else {"drones": [{"parameters": render}]}
+    with pytest.raises(ValueError, match="set them through set_instance_parameters"):
+        HyperDrone("unused", config=CONFIG, **arguments)  # rejected before anything compiles or loads
 
 
 def test_gym_autoreset_observations_match_explicit_render(scene_directory, monkeypatch):
@@ -663,7 +704,7 @@ def test_multi_agent_parameters(scene_directory):
         env.reset()
         table = env.drones
         sampled = env.instance_parameters()
-        assert all(set(instance) == {"agents"} and len(instance["agents"]) == env.num_agents for instance in sampled)
+        assert all(set(instance) == {"agents", "render"} and len(instance["agents"]) == env.num_agents for instance in sampled)
         assert any(len({agent["drone"] for agent in instance["agents"]}) > 1 for instance in sampled)
         for instance in sampled:
             for agent in instance["agents"]:
@@ -693,6 +734,14 @@ def test_multi_agent_parameters(scene_directory):
         with pytest.raises(ValueError, match="same integration timestep"):
             env._environment.set_instance_parameters(np.ones(env.total_instances, dtype=bool), json.dumps(native_updates))
         assert env.instance_parameters() == changed
+        env.set_instance_parameters({"render": {"shutter_fraction": 0.5}}, mask=[True, False])  # "agents" may be omitted
+        rendered = env.instance_parameters()
+        assert rendered[0] == {**changed[0], "render": {**changed[0]["render"], "shutter_fraction": 0.5}}
+        assert rendered[1] == changed[1]
+        env.set_instance_parameters({"agents": [{}] * env.num_agents, "render": {"brightness_scale": 0.5}}, mask=[False, True])
+        assert env.instance_parameters()[1]["render"]["brightness_scale"] == 0.5
+        with pytest.raises(ValueError, match="'agents' list"):
+            env.set_instance_parameters({"agent": [{}] * env.num_agents})
         states = env.observe_privileged()
         assert states.shape == (env.total_instances, env.num_agents * 18)
         assert env.action_dim == env.num_agents * 4
@@ -895,7 +944,7 @@ def test_drones_resolved_nominals(scene_directory):
         assert table[0]["parameters"] == env.parameters
         assert [entry["parameters"]["cameras"]["front"]["fov"] for entry in table] == [60, 90]
         env.reset()
-        for instance in env.instance_parameters():
+        for instance in without_render(env.instance_parameters()):
             assert instance == {**table[instance["drone"]]["parameters"], "drone": instance["drone"]}
         table[0]["parameters"]["cameras"]["front"]["fov"] = 20
         assert env.drones[0]["parameters"]["cameras"]["front"]["fov"] == 60
@@ -960,6 +1009,10 @@ def test_x500_target_frame(scene_directory):
         smoke_rollout(env)
         with pytest.raises(ValueError, match="target setup"):
             env.set_instance_parameters({"cameras": {"front": {"fov": 60}}})
+        with pytest.raises(ValueError, match="target setup"):
+            env.set_instance_parameters({"render": {"brightness_scale": 0.5}})
+        env.set_instance_parameters({"render": {"shutter_fraction": 0.5}})  # drawn per episode, not from the setup
+        assert all(entry["render"]["shutter_fraction"] == 0.5 for entry in env.instance_parameters())
     finally:
         env.close()
 
