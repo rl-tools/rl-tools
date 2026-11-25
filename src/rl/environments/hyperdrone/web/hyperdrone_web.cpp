@@ -2,6 +2,7 @@
 #include <rl_tools/rl/environments/hyperdrone/presets.h>
 #include <rl_tools/rl/environments/hyperdrone/operations_cpu.h>
 #include <rl_tools/rl/environments/hyperdrone/controllers/raptor/operations_cpu.h>
+#include <rl_tools/hyperlux/datasets/hssd/catalog.h>
 #include <rl_tools/hyperlux/datasets/procthor/catalog.h>
 
 #include <emscripten.h>
@@ -181,7 +182,7 @@ namespace rl_tools {
             drone.cameras[1].mount.pose.orientation[0] = math::cos(device.math, half_pitch);
             drone.cameras[1].mount.pose.orientation[2] = math::sin(device.math, half_pitch);
         }
-        hyperlux::datasets::procthor::GLB dataset{{}, {scene_path}};
+        hyperlux::datasets::glb::Dataset dataset{{}, {scene_path}};
         init(device, state.environment, dataset);
         const auto& world = state.environment.worlds[0];
         state.spawn = world.slots[world.active_slot].annotations.positions[0];
@@ -431,6 +432,12 @@ extern "C" EMSCRIPTEN_KEEPALIVE const char* demo_scenes() {
         auto scenes = nlohmann::json::array();
         for(const auto& scene: rl_tools::hyperlux::datasets::procthor::Train200::SCENES) {
             scenes.push_back({{"name", scene.id}, {"reference", scene.reference}});
+        }
+        for(const auto& scene: rl_tools::hyperlux::datasets::hssd::Train125::SCENES) {
+            scenes.push_back({{"name", "HSSD-Train-" + std::string(scene.id)}, {"reference", scene.reference}});
+        }
+        for(const auto& scene: rl_tools::hyperlux::datasets::hssd::Val43::SCENES) {
+            scenes.push_back({{"name", "HSSD-Val-" + std::string(scene.id)}, {"reference", scene.reference}});
         }
         return scenes.dump();
     }();
