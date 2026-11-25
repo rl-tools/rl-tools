@@ -1,4 +1,5 @@
 import {Conta} from "./conta.js";
+import {check_glb, load_saved_glb, save_glb, saved_glbs} from "./custom-scenes.js";
 import {create_touch_stick} from "./touch-stick.js";
 
 const params = new URLSearchParams(window.location.search);
@@ -20,7 +21,12 @@ target_fps.defaultValue = String(rendering_defaults.fps);
 const progress_element = document.getElementById("progress");
 const progress_percent = document.getElementById("progress-percent");
 const drone_select = document.getElementById("drone");
+const dataset_select = document.getElementById("dataset");
 const scene_select = document.getElementById("scene");
+const custom_panel = document.getElementById("custom-scenes");
+const custom_file = document.getElementById("custom-file");
+const custom_message = document.getElementById("custom-message");
+const conta_hash = document.getElementById("conta-hash");
 const reset_button = document.getElementById("reset");
 const flight_state = document.getElementById("flight-state");
 const position_readout = document.getElementById("position-readout");
@@ -71,6 +77,10 @@ const left_stick = create_touch_stick(document.getElementById("left-stick"), () 
 const right_stick = create_touch_stick(document.getElementById("right-stick"), () => touch_control && has_control());
 document.body.classList.toggle("touch-ui", navigator.maxTouchPoints > 0);
 
+function segmentation_label(id){
+    return id === 0xffffffff ? "No surface" : (segmentation_classes[id] ?? `Class ${id}`);
+}
+
 function hide_segmentation_hover(){
     segmentation_cursor = null;
     update_segmentation_readout();
@@ -92,7 +102,7 @@ function update_segmentation_readout(){
             const row = Math.floor(y * segmentation_canvas.height / rect.height);
             const id = segmentation_ids[row * segmentation_canvas.width + column];
             segmentation_center.hidden = true;
-            segmentation_tooltip.textContent = id === 0xffffffff ? "No surface" : segmentation_classes[id];
+            segmentation_tooltip.textContent = segmentation_label(id);
             segmentation_tooltip.hidden = false;
             segmentation_canvas.setAttribute("aria-describedby", "segmentation-tooltip");
             segmentation_tooltip.style.left = `${Math.max(0, Math.min(x + 10, rect.width - segmentation_tooltip.offsetWidth))}px`;
@@ -103,7 +113,7 @@ function update_segmentation_readout(){
     segmentation_cursor = null;
     segmentation_tooltip.hidden = true;
     const id = segmentation_ids[Math.floor(segmentation_canvas.height / 2) * segmentation_canvas.width + Math.floor(segmentation_canvas.width / 2)];
-    segmentation_center_label.textContent = id === 0xffffffff ? "No surface" : segmentation_classes[id];
+    segmentation_center_label.textContent = segmentation_label(id);
     segmentation_center.hidden = false;
     segmentation_canvas.setAttribute("aria-describedby", "segmentation-center-label");
 }
@@ -124,9 +134,12 @@ for(const panel of [tuning_panel, frame_rate_panel, rendering_panel]){
     panel.addEventListener("close", update_segmentation_readout);
 }
 
-for(const select of [scene_select, drone_select]){
+for(const select of [dataset_select, scene_select, drone_select]){
     select.addEventListener("change", () => {
         release_controls();
+        if(select === dataset_select){
+            params.delete("scene");
+        }
         params.set(select.id, select.value);
         window.location.search = params.toString();
     });
@@ -141,6 +154,65 @@ function populate(select, entries, selected){
         select.appendChild(option);
     }
     select.disabled = false;
+}
+
+function open_custom_scene(name){
+    release_controls();
+    params.set("dataset", "custom");
+    params.set("scene", name);
+    window.location.search = params.toString();
+}
+
+document.getElementById("conta-scene-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const hash = conta_hash.value.trim().toLowerCase().replace(/^conta:/, "");
+    if(!/^[0-9a-f]{40}$/.test(hash)){
+        custom_message.textContent = "Enter a 40-character hexadecimal Conta hash.";
+        return;
+    }
+    open_custom_scene(`conta:${hash}`);
+});
+
+custom_file.addEventListener("change", async () => {
+    const file = custom_file.files[0];
+    if(!file){
+        return;
+    }
+    custom_file.disabled = true;
+    custom_message.textContent = `Saving ${file.name} in this browser…`;
+    try{
+        open_custom_scene(await save_glb(file));
+    }
+    catch(error){
+        custom_message.textContent = `Could not save ${file.name}. ${error.message}`;
+    }
+    finally{
+        custom_file.value = "";
+        custom_file.disabled = false;
+    }
+});
+
+async function select_custom_scene(name){
+    custom_panel.hidden = false;
+    const placeholder = {name: "", label: "Select a custom scene"};
+    const entries = [placeholder];
+    try{
+        entries.push(...await saved_glbs());
+    }
+    catch(error){
+        custom_message.textContent = `Saved scenes are unavailable. ${error.message}`;
+    }
+    if(/^conta:[0-9a-f]{40}$/.test(name)){
+        entries.push({name, reference: name, require_index: true});
+        conta_hash.value = name;
+    }
+    const selected = entries.find(entry => entry.name === name);
+    populate(scene_select, entries, selected || placeholder);
+    scene_select.disabled = entries.length === 1;
+    if(name && !selected){
+        throw new Error("Custom scene unavailable. Enter a public Conta hash or choose the .glb file again.");
+    }
+    return name ? selected : null;
 }
 
 function find_configuration(){
@@ -296,7 +368,8 @@ function update_flight_state(){
     for(const id of ["left-stick", "right-stick"]){
         document.getElementById(id).setAttribute("aria-disabled", String(!controlling || !touch_control));
     }
-    flight_state.textContent = failed ? "Unavailable" : !ready ? "Loading" : document.hidden ? "Paused" : controlling ? "User control" : "Position hold";
+    const loading_status = !custom_panel.hidden && !scene_select.value ? "Choose scene" : "Loading";
+    flight_state.textContent = failed ? "Unavailable" : !ready ? loading_status : document.hidden ? "Paused" : controlling ? "User control" : "Position hold";
     if(ready && max_frames === 0){
         set_status(document.hidden ? "Simulation paused while this tab is hidden" : controlling ? (touch_control ? "Control active · Lift thumbs to hold position" : "Control active · Click or Esc to release") : "Simulation running · RAPTOR position hold");
     }
@@ -544,6 +617,7 @@ async function fetch_asset(asset){
     progress_percent.hidden = false;
     const bytes = await conta.load(asset.reference, {
         sha256: asset.sha256,
+        require_index: asset.require_index,
         on_progress: ({phase, received, total}) => {
             if(phase !== "download"){
                 const action = phase === "cache" ? "Loading cached" : phase === "verify" ? "Verifying" : "Locating";
@@ -643,21 +717,48 @@ async function main(){
             }
         },
     });
-    if(module._demo_api_version?.() !== 10){
+    if(module._demo_api_version?.() !== 11){
         throw new Error("The page and simulation bundle are incompatible. Deploy the matching blob/build files and update the pinned revision in download_blob.sh.");
     }
     const configuration = setup_rendering(JSON.parse(module.ccall("demo_configurations", "string", [], [])));
     const seed = Number(layout_seed.value);
     const [registry, pose] = await Promise.all([read_json("registry.json"), read_json("pose.json")]);
-    const scenes = JSON.parse(module.ccall("demo_scenes", "string", [], []));
-    const scene = scenes.find(scene => scene.name === (params.get("scene") || pose.scene));
-    const drone = registry.drones.find(drone => drone.name === (params.get("drone") || registry.drones[0].name));
-    if(!scene || !drone){
-        throw new Error("Unknown scene or airframe in the page URL.");
-    }
-    const default_scene = scenes.find(scene => scene.name === pose.scene);
-    if(default_scene?.reference !== pose.reference || pose.position?.length !== 3 || !pose.position.every(Number.isFinite) || !Number.isFinite(pose.yaw_degrees)){
+    const datasets = JSON.parse(module.ccall("demo_datasets", "string", [], []));
+    const custom = {name: "custom", label: "Custom", scenes: []};
+    datasets.push(custom);
+    const default_dataset = datasets.find(dataset => dataset.name === "procthor");
+    const default_scene = default_dataset?.scenes.find(scene => scene.name === pose.scene);
+    if(!default_scene || default_scene.reference !== pose.reference || pose.position?.length !== 3 || !pose.position.every(Number.isFinite) || !Number.isFinite(pose.yaw_degrees)){
         throw new Error("pose.json must pin a Train200 scene and a finite FLU position and yaw.");
+    }
+    const requested_scene = params.get("scene");
+    const requested_dataset = params.get("dataset");
+    const dataset = datasets.find(dataset => requested_dataset ? dataset.name === requested_dataset : dataset.scenes.some(scene => scene.name === (requested_scene || pose.scene)));
+    if(!dataset){
+        throw new Error("Unknown dataset or scene in the page URL.");
+    }
+    populate(dataset_select, datasets, dataset);
+    const drone = registry.drones.find(drone => drone.name === (params.get("drone") || registry.drones[0].name));
+    if(!drone){
+        throw new Error("Unknown airframe in the page URL.");
+    }
+    populate(drone_select, registry.drones, drone);
+    let scene;
+    if(dataset === custom){
+        scene = await select_custom_scene(requested_scene);
+        if(!scene){
+            update_flight_state();
+            set_status("Select a saved scene, enter a public Conta hash, or choose a .glb file to keep in this browser.");
+            return;
+        }
+    }
+    else{
+        const scene_name = requested_scene || (dataset === default_dataset ? pose.scene : dataset.scenes[0].name);
+        scene = dataset.scenes.find(scene => scene.name === scene_name);
+        if(!scene){
+            throw new Error("Unknown scene in the page URL.");
+        }
+        populate(scene_select, dataset.scenes, scene);
     }
     if(!Array.isArray(pose.other_positions) || pose.other_positions.length !== 7
         || !pose.other_positions.every(position => Array.isArray(position) && position.length === 3 && position.every(Number.isFinite))){
@@ -670,9 +771,11 @@ async function main(){
             throw new Error("The airframe registry must supply a dynamics model and a finite FLU camera position in metres.");
         }
     }
-    populate(scene_select, scenes, scene);
-    populate(drone_select, registry.drones, drone);
-    module.FS.writeFile("/scene.glb", await fetch_asset(scene));
+    const bytes = scene.reference ? await fetch_asset(scene) : await load_saved_glb(scene.name);
+    if(dataset === custom){
+        check_glb(bytes);
+    }
+    module.FS.writeFile("/scene.glb", bytes);
     const airframes = [];
     for(const [index, entry] of drones.entries()){
         const path = `/drone-${index}.glb`;

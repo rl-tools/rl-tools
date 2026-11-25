@@ -23,6 +23,9 @@
         <section class="simulation" aria-label="Interactive drone flight">
             <div class="toolbar">
                 <div class="drone-control">
+                    <label class="selector" for="dataset"><span>Dataset</span>
+                        <select id="dataset" aria-label="Dataset" disabled></select>
+                    </label>
                     <label class="selector" for="scene"><span>Scene</span>
                         <select id="scene" aria-label="Scene" disabled></select>
                     </label>
@@ -39,6 +42,15 @@
                 </div>
             </div>
 
+            <div id="custom-scenes" hidden>
+                <form id="conta-scene-form">
+                    <label for="conta-hash">Public Conta hash</label>
+                    <input id="conta-hash" type="text" placeholder="conta:… or SHA-1" spellcheck="false" required>
+                    <button type="submit">Load scene</button>
+                </form>
+                <label for="custom-file">Local GLB <input id="custom-file" type="file" accept=".glb,model/gltf-binary"></label>
+                <span id="custom-message" role="status"></span>
+            </div>
             <div class="status-bar">
                 <div class="loading-status">
                     <div class="status-heading">

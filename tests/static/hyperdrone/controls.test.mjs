@@ -32,7 +32,7 @@ for(const fidelity of ["low", "medium", "high", "very-high"]){
     }
 }
 
-function fixture({defer_mouse_lock = false, search = "", catalog = configurations, api_version = 10, fpv_position = [0.08, 0, 0.08]} = {}){
+function fixture({defer_mouse_lock = false, search = "", catalog = configurations, api_version = 11, fpv_position = [0.08, 0, 0.08]} = {}){
     const document = new EventTarget();
     const window = new EventTarget();
     const classes = new Set();
@@ -136,8 +136,12 @@ function fixture({defer_mouse_lock = false, search = "", catalog = configuration
             if(name === "demo_configurations"){
                 return JSON.stringify(catalog);
             }
-            if(name === "demo_scenes"){
-                return JSON.stringify(scenes);
+            if(name === "demo_datasets"){
+                return JSON.stringify([
+                    {name: "hyperdrone-originals", label: "HyperDrone Originals", scenes: [{name: "warehouse", reference: "warehouse-glb"}]},
+                    {name: "hssd", label: "HSSD", scenes: [{name: "HSSD-Train-123", reference: "train"}, {name: "HSSD-Val-456", reference: "val"}]},
+                    {name: "procthor", label: "ProcTHOR", scenes},
+                ]);
             }
             assert.equal(name, "demo_run");
             if(abort_reason !== undefined){
@@ -149,6 +153,7 @@ function fixture({defer_mouse_lock = false, search = "", catalog = configuration
     };
     const context = vm.createContext({
         document, window, navigator: {maxTouchPoints: 2, gpu: {}}, performance, URLSearchParams, create_touch_stick,
+        saved_glbs: async () => [],
         Conta: class {async load(reference){ events.push(`asset:${reference}`); return new Uint8Array(); }},
         console: {...console, error: error => errors.push(error)},
         import_module: async () => ({default: async options => {
@@ -220,6 +225,8 @@ test("the full rendering catalog supplies the existing default and every compile
     const f = fixture();
     await f.load();
     assert.deepEqual(f.errors, []);
+    assert.equal(f.element("dataset").value, "procthor");
+    assert.equal(f.element("scene").value, "ProcTHOR-Train-106");
     assert.deepEqual(f.calls.find(call => call.name === "demo_run"), {
         name: "demo_run", return_type: "number",
         argument_types: ["string", "string", "number", "string", "string"],
@@ -304,6 +311,59 @@ test("URL rendering choices reach WASM and survive scene and airframe changes", 
     assert.equal(params.get("frames"), "2");
 });
 
+test("a scene-only HSSD link selects its dataset and switching to Originals loads the warehouse", async () => {
+    const f = fixture({search: "?scene=HSSD-Val-456&drone=ARPL&frames=2&seed=9"});
+    await f.load();
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(f.element("dataset").options.map(option => option.textContent), ["HyperDrone Originals", "HSSD", "ProcTHOR", "Custom"]);
+    assert.equal(f.element("dataset").value, "hssd");
+    assert.deepEqual(f.element("scene").options.map(option => option.value), ["HSSD-Train-123", "HSSD-Val-456"]);
+    assert.equal(f.element("scene").value, "HSSD-Val-456");
+    f.element("dataset").value = "hyperdrone-originals";
+    send(f.element("dataset"), "change");
+    const params = new URLSearchParams(f.window.location.search);
+    assert.deepEqual(Object.fromEntries(params), {dataset: "hyperdrone-originals", drone: "ARPL", frames: "2", seed: "9"});
+    const originals = fixture({search: params.toString()});
+    await originals.load();
+    assert.deepEqual(originals.errors, []);
+    assert.deepEqual(originals.element("scene").options.map(option => option.value), ["warehouse"]);
+    assert.equal(originals.element("scene").value, "warehouse");
+    assert.ok(originals.events.includes("asset:warehouse-glb"));
+    assert.equal(JSON.parse(originals.calls.find(call => call.name === "demo_run").args[3]).position, undefined);
+});
+
+test("Custom waits for a scene and accepts a pasted public hash while preserving flight settings", async () => {
+    const f = fixture({search: "?dataset=custom&seed=9"});
+    await f.load();
+    assert.deepEqual(f.errors, []);
+    assert.equal(f.element("custom-scenes").hidden, false);
+    assert.equal(f.element("scene").disabled, true);
+    assert.ok(!f.events.some(event => event.startsWith("asset:")));
+    f.element("conta-hash").value = "invalid";
+    send(f.element("conta-scene-form"), "submit");
+    assert.match(f.element("custom-message").textContent, /hexadecimal/);
+    const hash = "af".repeat(20);
+    f.element("conta-hash").value = `  conta:${hash.toUpperCase()}  `;
+    send(f.element("conta-scene-form"), "submit");
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(f.window.location.search)), {dataset: "custom", seed: "9", scene: `conta:${hash}`});
+});
+
+test("an unavailable local scene leaves the file chooser and dataset selector available", async () => {
+    const f = fixture({search: "?dataset=custom&scene=local:absent"});
+    await f.load();
+    assert.match(f.element("error").textContent, /choose the .glb file again/i);
+    assert.equal(f.element("custom-scenes").hidden, false);
+    assert.equal(f.element("dataset").disabled, false);
+    assert.ok(!f.events.some(event => event.startsWith("asset:")));
+});
+
+test("a scene outside the requested dataset fails before any asset download", async () => {
+    const f = fixture({search: "?dataset=hssd&scene=ProcTHOR-Train-106"});
+    await f.load();
+    assert.match(f.element("error").textContent, /unknown scene/i);
+    assert.equal(f.events.some(event => event.startsWith("asset:")), false);
+});
+
 test("an unavailable URL rendering choice can be corrected before downloading scene assets", async () => {
     for(const requested of ["not-compiled", "high-mb1-aa1-123x456"]){
         const f = fixture({search: `?render=${requested}&frames=2`});
@@ -333,7 +393,7 @@ test("an empty rendering URL choice selects the default configuration", async ()
 });
 
 test("empty or incompatible bundles fail before fetching scene assets", async () => {
-    for(const options of [{catalog: []}, ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map(api_version => ({api_version}))]){
+    for(const options of [{catalog: []}, ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(api_version => ({api_version}))]){
         const f = fixture(options);
         await f.load();
         assert.equal(f.element("error").hidden, false);
@@ -944,6 +1004,7 @@ const releases = {
     pagehide: f => send(f.window, "pagehide"),
     resize: f => send(f.window, "resize"),
     hidden: f => { f.document.hidden = true; send(f.document, "visibilitychange"); },
+    dataset: f => send(f.element("dataset"), "change"),
     scene: f => send(f.element("scene"), "change"),
     drone: f => send(f.element("drone"), "change"),
     tuning: f => f.click("touch-tuning"),

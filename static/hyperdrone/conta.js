@@ -47,7 +47,7 @@ export class Conta {
         return this.indexes.get(entry_point);
     }
 
-    async load(reference, {sha256, on_progress = () => {}} = {}){
+    async load(reference, {sha256, require_index = false, on_progress = () => {}} = {}){
         const sha1 = reference.replace(/^conta:/, "");
         if(!/^[0-9a-f]{40}$/.test(sha1)){
             throw new Error(`Invalid conta reference: ${reference}`);
@@ -84,18 +84,6 @@ export class Conta {
         catch(error){
             console.warn("Conta cache unavailable:", error);
         }
-        if(cache){
-            try{
-                const cached = await cache.match(cache_key);
-                if(cached){
-                    return await read(cached, true, sha256 || cached.headers.get("X-Conta-SHA256"), "cache");
-                }
-            }
-            catch(error){
-                failures.push(`Cache ${sha1}: ${error.message}`);
-                await cache.delete(cache_key).catch(() => {});
-            }
-        }
         const download = async (url, compressed, expected_sha256) => {
             const key = String(url);
             if(attempted.has(key)){
@@ -130,9 +118,26 @@ export class Conta {
                 return null;
             }
         };
-        const local = await download(cache_key, true, sha256);
-        if(local !== null){
-            return local;
+        const load_local = async expected_sha256 => {
+            if(cache){
+                try{
+                    const cached = await cache.match(cache_key);
+                    if(cached){
+                        return await read(cached, true, expected_sha256 || cached.headers.get("X-Conta-SHA256"), "cache");
+                    }
+                }
+                catch(error){
+                    failures.push(`Cache ${sha1}: ${error.message}`);
+                    await cache.delete(cache_key).catch(() => {});
+                }
+            }
+            return download(cache_key, true, expected_sha256);
+        };
+        if(!require_index){
+            const local = await load_local(sha256);
+            if(local !== null){
+                return local;
+            }
         }
         for(const entry_point of this.entry_points){
             try{
@@ -144,6 +149,12 @@ export class Conta {
                 }
                 if(!/^[0-9a-f]{64}$/.test(entry.sha256) || (sha256 && sha256 !== entry.sha256)){
                     throw new Error(`Index SHA-256 disagrees with the pinned asset ${sha1}`);
+                }
+                if(require_index){
+                    const local = await load_local(entry.sha256);
+                    if(local !== null){
+                        return local;
+                    }
                 }
                 for(const shard of entry.shards){
                     const template = index.shards[shard.id]?.url;

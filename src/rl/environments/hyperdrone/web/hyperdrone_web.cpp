@@ -3,6 +3,7 @@
 #include <rl_tools/rl/environments/hyperdrone/operations_cpu.h>
 #include <rl_tools/rl/environments/hyperdrone/controllers/raptor/operations_cpu.h>
 #include <rl_tools/hyperlux/datasets/hssd/catalog.h>
+#include <rl_tools/hyperlux/datasets/hyperdrone_originals/catalog.h>
 #include <rl_tools/hyperlux/datasets/procthor/catalog.h>
 
 #include <emscripten.h>
@@ -419,7 +420,7 @@ static std::string configuration_catalog(web::Configurations<CONFIGS...>) {
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE int demo_api_version() {
-    return 10;
+    return 11;
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE const char* demo_configurations() {
@@ -427,19 +428,24 @@ extern "C" EMSCRIPTEN_KEEPALIVE const char* demo_configurations() {
     return catalog.c_str();
 }
 
-extern "C" EMSCRIPTEN_KEEPALIVE const char* demo_scenes() {
+extern "C" EMSCRIPTEN_KEEPALIVE const char* demo_datasets() {
     static const std::string catalog = [] {
-        auto scenes = nlohmann::json::array();
-        for(const auto& scene: rl_tools::hyperlux::datasets::procthor::Train200::SCENES) {
-            scenes.push_back({{"name", scene.id}, {"reference", scene.reference}});
-        }
-        for(const auto& scene: rl_tools::hyperlux::datasets::hssd::Train125::SCENES) {
-            scenes.push_back({{"name", "HSSD-Train-" + std::string(scene.id)}, {"reference", scene.reference}});
-        }
-        for(const auto& scene: rl_tools::hyperlux::datasets::hssd::Val43::SCENES) {
-            scenes.push_back({{"name", "HSSD-Val-" + std::string(scene.id)}, {"reference", scene.reference}});
-        }
-        return scenes.dump();
+        using namespace rl_tools::hyperlux::datasets;
+        auto datasets = nlohmann::json::array({
+            {{"name", hyperdrone_originals::Dataset::NAME}, {"label", "HyperDrone Originals"}},
+            {{"name", "hssd"}, {"label", "HSSD"}},
+            {{"name", "procthor"}, {"label", "ProcTHOR"}},
+        });
+        const auto append = [](nlohmann::json& dataset, const auto& scenes, const std::string& prefix = "") {
+            for(const auto& scene : scenes) {
+                dataset["scenes"].push_back({{"name", prefix + scene.id}, {"reference", scene.reference}});
+            }
+        };
+        append(datasets[0], hyperdrone_originals::Dataset::SCENES);
+        append(datasets[1], hssd::Train125::SCENES, "HSSD-Train-");
+        append(datasets[1], hssd::Val43::SCENES, "HSSD-Val-");
+        append(datasets[2], procthor::Train200::SCENES);
+        return datasets.dump();
     }();
     return catalog.c_str();
 }
@@ -464,8 +470,10 @@ static int run(const char* scene_path, const char* policy_path, int max_frames, 
     init(device, state, scene_path, drones);
     show_gpu_info(get_renderer(device, state.environment.worlds[0]).backend->adapter);
     auto classes = nlohmann::json::object();
-    for(const auto& entry: state.environment.shared.segmentation_taxonomy->classes) {
-        classes[std::to_string(entry.first)] = entry.second;
+    if(const auto& taxonomy = state.environment.shared.segmentation_taxonomy) {
+        for(const auto& entry: taxonomy->classes) {
+            classes[std::to_string(entry.first)] = entry.second;
+        }
     }
     const std::string class_names = classes.dump();
     EM_ASM({

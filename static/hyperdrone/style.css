@@ -28,6 +28,13 @@ h1 img { display: block; width: 200px; height: auto; margin: auto; }
 .drone-control { flex-wrap: wrap; gap: 8px 20px; }
 .selector { gap: 8px; }
 .selector > span { color: var(--muted); font: 10px var(--mono); letter-spacing: .07em; text-transform: uppercase; }
+#custom-scenes:not([hidden]), #conta-scene-form, #custom-scenes > label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#custom-scenes:not([hidden]) { padding: 9px 0; gap: 8px 20px; border-bottom: 1px solid var(--line); }
+#conta-hash { min-width: 0; width: 21ch; font: inherit; padding: 4px 8px; }
+#custom-file { max-width: 100%; }
+#custom-message { color: var(--muted); }
+.selector[for="scene"] { max-width: 100%; min-width: 0; }
+#scene { min-width: 0; max-width: min(32ch, 100%); }
 .session-controls { margin-left: auto; gap: 14px; flex-wrap: wrap; }
 select, button { font: inherit; color: inherit; background: #fff; border: 1px solid #9da59b; border-radius: 0; padding: 4px 8px; min-height: 28px; }
 select {
@@ -155,6 +162,7 @@ kbd { display: inline-block; min-width: 18px; padding: 1px 4px; border: 1px soli
     .touch-ui .rgb-views { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "onboard onboard" "left right" "external external"; }
     .touch-ui #flight-state { font-size: 10px; }
     .touch-ui .drone-control { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .touch-ui .selector[for="dataset"] { grid-column: 1 / -1; }
     .touch-ui .selector { min-width: 0; }
     .touch-ui select { width: 100%; }
     .touch-controlling #flight-state { display: none; }

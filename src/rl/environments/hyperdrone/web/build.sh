@@ -114,7 +114,7 @@ source "$SCRIPT_DIR/toolchain.sh"
 } > "$BUILD_DIR/hyperdrone_web_configurations.h"
 
 em++ "${WEB_FLAGS[@]}" \
-    -sEXPORTED_FUNCTIONS=_demo_run,_demo_scenes,_demo_configurations,_demo_api_version,_main \
+    -sEXPORTED_FUNCTIONS=_demo_run,_demo_datasets,_demo_configurations,_demo_api_version,_main \
     "$SCRIPT_DIR/hyperdrone_web.cpp" \
     "${WEB_INPUTS[@]}" \
     -o "$BUILD_DIR/hyperdrone_web.js"

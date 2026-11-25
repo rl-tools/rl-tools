@@ -3,6 +3,7 @@ import {createHash} from "node:crypto";
 import {gzipSync, gunzipSync} from "node:zlib";
 import {test} from "node:test";
 import {Conta} from "../../../static/hyperdrone/conta.js";
+import {load_saved_glb, save_glb, saved_glbs} from "../../../static/hyperdrone/custom-scenes.js";
 
 const data = new TextEncoder().encode("A small content-addressed scene fixture");
 const sha1 = createHash("sha1").update(data).digest("hex");
@@ -45,8 +46,11 @@ function network(t, routes){
 function browser_cache(t){
     const entries = new Map();
     const cache = {
+        async keys(){
+            return Array.from(entries.keys(), url => new Request(url));
+        },
         async match(key){
-            return entries.get(String(key))?.clone();
+            return entries.get(key.url ?? String(key))?.clone();
         },
         async put(key, response){
             entries.set(String(key), new Response(await response.arrayBuffer(), {headers: response.headers}));
@@ -85,6 +89,18 @@ test("missing local blob resolves the index and prefers remote gzip", async t =>
     const conta = new Conta({overlay, entry_points: [entry_point]});
     assert.deepEqual(await conta.load(sha1), data);
     assert.deepEqual(requests, [`${overlay}${sha1}.gz`, entry_point, index_url, gzip_url]);
+});
+
+test("a custom Conta hash must belong to the public index even when cached locally", async t => {
+    const {cache} = browser_cache(t);
+    const requests = network(t, {...index_routes(), [`${overlay}${sha1}.gz`]: compressed});
+    const unknown = "f".repeat(40);
+    await cache.put(`${overlay}${unknown}.gz`, new Response(compressed));
+    const conta = new Conta({overlay, entry_points: [entry_point]});
+    await assert.rejects(conta.load(unknown, {require_index: true}), /Index does not list/);
+    assert.deepEqual(requests, [entry_point, index_url]);
+    assert.deepEqual(await conta.load(sha1, {require_index: true}), data);
+    assert.deepEqual(requests, [entry_point, index_url, `${overlay}${sha1}.gz`]);
 });
 
 test("corrupt local gzip falls through to the indexed remote provider", async t => {
@@ -218,3 +234,23 @@ for(const method of ["open", "match", "put"]){
         assert.deepEqual(await new Conta({overlay}).load(sha1), data);
     });
 }
+
+test("local GLBs persist with their filenames, deduplicate by content, and load without network access", async t => {
+    browser_cache(t);
+    const requests = network(t, {});
+    const json = Buffer.from('{"asset":{"version":"2.0"}} ');
+    const bytes = Buffer.alloc(20 + json.length);
+    bytes.write("glTF");
+    bytes.writeUInt32LE(2, 4);
+    bytes.writeUInt32LE(bytes.length, 8);
+    bytes.writeUInt32LE(json.length, 12);
+    bytes.write("JSON", 16);
+    json.copy(bytes, 20);
+    const name = await save_glb(new File([bytes], "a.glb"));
+    assert.equal(name, `local:${createHash("sha256").update(bytes).digest("hex")}`);
+    assert.equal(await save_glb(new File([bytes], "倉庫.glb")), name);
+    await assert.rejects(save_glb(new File([data], "invalid.glb")), /binary glTF/);
+    assert.deepEqual(await saved_glbs(), [{name, label: "倉庫.glb"}]);
+    assert.deepEqual(await load_saved_glb(name), new Uint8Array(bytes));
+    assert.deepEqual(requests, []);
+});

@@ -257,8 +257,8 @@ semantic segmentation, normals, and optical flow. RAPTOR runs at 100 Hz: WASD mo
 E ascends, and Q descends through current-relative position and velocity targets; releasing
 the keys holds position and altitude. Combined input is normalized to the configured speed. Click a
 camera to capture or release the mouse, horizontal mouse motion controls yaw, and RAPTOR
-holds position without user input; hidden tabs pause. The scene selector uses the shared
-`procthor::Train200` catalog. `static/hyperdrone/registry.json` pins the rigged airframes and
+holds position without user input; hidden tabs pause. The dataset selector lists HyperDrone Originals, HSSD Train125 and Val43, ProcTHOR Train200, and Custom. For example, `?dataset=hyperdrone-originals&scene=warehouse` opens the warehouse. Under Custom, paste a public Conta SHA-1 or choose a local GLB. The browser caches local files by content and lists them by filename on subsequent visits.
+`static/hyperdrone/registry.json` pins the rigged airframes and
 RAPTOR checkpoint; `pose.json` pins the default scene and its starting position in FLU meters
 and yaw in degrees (other scenes use HyperDrone's free-space annotations).
 The browser conta `load` resolver reuses verified gzip assets from persistent browser Cache Storage;
