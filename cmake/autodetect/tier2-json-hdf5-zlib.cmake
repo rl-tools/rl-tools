@@ -11,12 +11,25 @@ if(NOT RL_TOOLS_DISABLE_JSON)
         if(POLICY CMP0135)
             cmake_policy(SET CMP0135 NEW)
         endif()
-        FetchContent_Declare(nlohmann_json
-                URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
-                URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
-        )
-        rl_tools_fetchcontent_makeavailable_quiet(nlohmann_json)
-        target_include_directories(rl_tools_full INTERFACE ${nlohmann_json_SOURCE_DIR}/include)
+        function(rl_tools_fetch_json)
+            set(RL_TOOLS_JSON_VERSION 3.11.3)
+            set(RL_TOOLS_JSON_ARCHIVE "${FETCHCONTENT_BASE_DIR}/nlohmann_json-download/json-v${RL_TOOLS_JSON_VERSION}.tar.xz")
+            if(RL_TOOLS_OFFLINE_BUILD)
+                set(RL_TOOLS_JSON_URL "${RL_TOOLS_JSON_ARCHIVE}")
+                set(FETCHCONTENT_FULLY_DISCONNECTED OFF)
+            else()
+                set(RL_TOOLS_JSON_URL "https://github.com/nlohmann/json/releases/download/v${RL_TOOLS_JSON_VERSION}/json.tar.xz")
+            endif()
+            FetchContent_Declare(nlohmann_json
+                    URL "${RL_TOOLS_JSON_URL}"
+                    URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+                    DOWNLOAD_DIR "${FETCHCONTENT_BASE_DIR}/nlohmann_json-download"
+                    DOWNLOAD_NAME "json-v${RL_TOOLS_JSON_VERSION}.tar.xz"
+            )
+            rl_tools_fetchcontent_makeavailable_quiet(nlohmann_json)
+            target_include_directories(rl_tools_full INTERFACE ${nlohmann_json_SOURCE_DIR}/include)
+        endfunction()
+        rl_tools_fetch_json()
         target_compile_definitions(rl_tools_full INTERFACE RL_TOOLS_ENABLE_JSON)
         set(RL_TOOLS_ENABLE_JSON ON)
         set(RL_TOOLS_SUMMARY_JSON_REASON "FetchContent 3.11.3")

@@ -86,13 +86,20 @@ def cuda_target():
 def workspace_tag(component=None):
     from .. import __version__
     fingerprint = f"{source_root()}|{os.path.abspath(sys.executable)}|{sysconfig.get_config_var('SOABI')}|{__version__}|{host_target()}"
+    dependency_files = sorted((source_root() / "cmake").rglob("*.cmake"))
     if component is not None:
         # the component's own sources identify the tree too: a package built on this JIT may live in
         # another checkout than the rl-tools root, and CMake keeps the source directory it was configured with
         source = Path(component.source_dir) if component.source_dir else native_root() / component.name
         fingerprint += f"|{source.resolve()}"
+        dependency_files.append(source / "CMakeLists.txt")
         if component.needs_cuda:
             fingerprint += "|" + cuda_target()
+    for path in dependency_files:
+        if path.is_file():
+            contents = path.read_text()
+            if "fetchcontent_declare" in contents.lower():
+                fingerprint += f"|{path}:{contents}"
     return hashlib.sha1(fingerprint.encode()).hexdigest()[:8]
 
 

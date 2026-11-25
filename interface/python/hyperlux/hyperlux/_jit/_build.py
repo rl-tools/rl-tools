@@ -59,7 +59,7 @@ def configured_fetchcontent_base(directory):
 
 def configure(component, directory):
     progress(component, f"preparing {component.name} ({component.variant.upper()}); downloading build dependencies if needed...")
-    seeded = seed_dependencies(directory.name)
+    seeded = seed_dependencies(directory.name, source_dir(component))
     arguments = [
         "cmake",
         "-S", source_dir(component),
@@ -73,6 +73,7 @@ def configure(component, directory):
         # fully qualified: the rl_tools root CMakeLists cannot append the build-dir
         # basename to an externally-passed value (non-FORCE cache set)
         f"-DFETCHCONTENT_BASE_DIR={fetchcontent_base(directory)}",
+        "-UFETCHCONTENT_SOURCE_DIR_*",
     ]
     for fetch_name, path in sorted(seeded.items()):
         arguments.append(f"-DFETCHCONTENT_SOURCE_DIR_{fetch_name}={path}")

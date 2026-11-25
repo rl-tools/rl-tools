@@ -154,6 +154,20 @@ def test_workspace_layout():
     assert jit.build_dir(elsewhere) != directory
 
 
+def test_git_repin_selects_a_fresh_workspace(tmp_path, monkeypatch):
+    from hyperlux._jit import _workspace
+
+    monkeypatch.setattr(_workspace, "source_root", lambda: tmp_path)
+    component = jit.Component(name="toy", variant="cpu", source_dir=str(tmp_path / "component"))
+    for name, path in (("OWL", tmp_path / "cmake/optional/optix.cmake"),
+                       ("STB", tmp_path / "component/CMakeLists.txt")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"FetchContent_Declare({name} GIT_TAG {'a' * 40})")
+        before = jit.build_dir(component)
+        path.write_text(f"FetchContent_Declare({name} GIT_TAG {'b' * 40})")
+        assert jit.build_dir(component) != before
+
+
 def test_python_environments_have_separate_workspaces(tmp_path, monkeypatch):
     executable = Path(sys.executable).resolve()
     first = tmp_path / "first" / "bin" / "python3"
