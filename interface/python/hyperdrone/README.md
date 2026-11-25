@@ -337,7 +337,7 @@ counterpart).
 
 ## Publishing
 
-hyperlux and hyperdrone are released as a pair with one version number: `interface/python/scripts/set_version.py <version>` writes it into both packages and into hyperdrone's exact `hyperlux==` pin (a `.postN` suffix bumps hyperdrone alone), and `interface/python/scripts/publish.sh` builds both, rehearses the install from the built artifacts, uploads hyperlux and then hyperdrone. Native components remain JIT-compiled on first use.
+hyperlux and hyperdrone are released as a pair with one version number: `interface/python/scripts/set_version.py <version>` writes it into both packages and into hyperdrone's exact `hyperlux==` pin (a `.postN` suffix bumps hyperdrone alone), and `interface/python/scripts/publish_hyperlux_hyperdrone.sh` builds both, rehearses the install from the built artifacts, uploads hyperlux and then hyperdrone. Native components remain JIT-compiled on first use.
 
 ## Tests
 

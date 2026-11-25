@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build, check, rehearse and upload the hyperlux and hyperdrone release pair.
-#   publish.sh                 build both, rehearse the install, upload hyperlux then hyperdrone
-#   publish.sh --build-only    keep the artifacts in interface/python/dist/release.* without uploading
-#   publish.sh --hyperdrone-only   a hyperdrone post-release against the published hyperlux
+#   publish_hyperlux_hyperdrone.sh                 build both, rehearse the install, upload hyperlux then hyperdrone
+#   publish_hyperlux_hyperdrone.sh --build-only    keep the artifacts in interface/python/dist/release.* without uploading
+#   publish_hyperlux_hyperdrone.sh --hyperdrone-only   a hyperdrone post-release against the published hyperlux
 set -euo pipefail
 
 usage() {
