@@ -322,7 +322,7 @@ class _DownloadLock:
                     continue
                 if age > _LOCK_STALE_SECONDS:
                     print(f"conta: taking over {self.path}, its holder stopped refreshing it {age:.0f} s ago", file=sys.stderr)
-                    self.path.unlink(missing_ok=True)
+                    self._remove()
                     continue
                 if not announced:
                     print(f"conta: waiting for {self.path}, held by {_printable(self._holder())}", file=sys.stderr)
@@ -340,7 +340,13 @@ class _DownloadLock:
         self._stopping.set()
         self._heartbeat.join()
         if self._holder() == self.token:
-            self.path.unlink(missing_ok=True)
+            self._remove()
+
+    def _remove(self):
+        try:
+            self.path.unlink()
+        except OSError:  # also PermissionError while another process reads the lock on Windows; the lock then goes stale
+            pass
 
     def _beat(self):
         while not self._stopping.wait(_LOCK_HEARTBEAT_SECONDS):

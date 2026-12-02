@@ -725,6 +725,27 @@ def test_stale_lock_is_taken_over(tmp_path):
     assert not lock.exists()
 
 
+def test_lock_removal_failure_is_not_fatal(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    write_store_blob(store, ABC_SHA1, b"abc")
+    lock = tmp_path / "cache" / f"{ABC_SHA1}.lock"
+    write_store_blob(lock.parent, lock.name, b"1-crashed")
+    stale = time.time() - 2 * conta._LOCK_STALE_SECONDS
+    os.utime(lock, (stale, stale))
+    unlink, calls = Path.unlink, []
+
+    def sharing_violation(path, missing_ok=False):
+        if path == lock:
+            calls.append(path)
+            if len(calls) % 2:
+                raise PermissionError("[WinError 32] The process cannot access the file because it is being used by another process")
+        return unlink(path, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", sharing_violation)
+    assert conta.resolve(ABC_SHA1, config(tmp_path, store=store)).read_bytes() == b"abc"
+    assert len(calls) == 3 and lock.exists()
+
+
 def test_heartbeat_keeps_lock_and_release_spares_replaced_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(conta, "_LOCK_POLL_SECONDS", 0.02)
     monkeypatch.setattr(conta, "_LOCK_HEARTBEAT_SECONDS", 0.05)
