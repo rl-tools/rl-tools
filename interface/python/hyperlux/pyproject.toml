@@ -10,7 +10,7 @@ license = {text = "MIT"}
 description = "HyperLux: the batch raytracer behind HyperDrone (OptiX, Metal, Vulkan, WebGPU, CPU)."
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy", "nanobind>=2.0", "conta>=0.0.1"]
+dependencies = ["numpy", "nanobind>=2.0", "conta>=0.0.9"]
 
 [project.optional-dependencies]
 examples = ["matplotlib", "imageio", "imageio-ffmpeg"]
