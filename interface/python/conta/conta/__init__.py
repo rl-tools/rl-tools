@@ -1,6 +1,6 @@
 """Client for the sha1 content-addressed asset store; the index contract (format 1) is in README.md, and conta.index generates the index.
 
-Protocol twin of the C++ client (include/conta/conta.h): plain and gzip blobs share one cache as <sha1> and <sha1>.gz; downloads are verified against their decoded hashes and published by atomic rename. load() returns bytes and prefers compressed storage; resolve() returns a plain filesystem path. CONTA_CACHE selects the shared cache and CONTA_SEARCH_PATH adds read-only directories searched after it. Failures raise ContaError.
+Protocol twin of the C++ client (include/conta/conta.h): plain and gzip blobs share one cache as <sha1> and <sha1>.gz; downloads are verified against their decoded hashes, published by atomic rename and deduplicated across threads, processes and hosts through <sha1>.lock. load() returns bytes and prefers compressed storage; resolve() returns a plain filesystem path. CONTA_CACHE selects the shared cache and CONTA_SEARCH_PATH adds read-only directories searched after it. Failures raise ContaError.
 
 A reference is a bare 40-hex sha1, a "conta:<sha1>" string, or a store manifest entry
 {"description": ..., "hash": ...}; only the hash is used.
@@ -16,6 +16,7 @@ import secrets
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +35,9 @@ _DOWNLOAD_ATTEMPTS = 3
 _CONNECT_TIMEOUT = 15
 _STALL_SECONDS = 60
 _STALL_BYTES_PER_SECOND = 1024
+_LOCK_POLL_SECONDS = 1
+_LOCK_HEARTBEAT_SECONDS = 5
+_LOCK_STALE_SECONDS = 30
 _HEX = set("0123456789abcdef")
 _ALPHANUMERIC = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _URL_CHARACTERS = _ALPHANUMERIC | set("._~:/?&=+,;@-#")
@@ -297,6 +301,61 @@ def _fetch_blob(url, sha1, sha256, description, target, compressed=False, in_mem
         temporary.unlink(missing_ok=True)
 
 
+class _DownloadLock:
+    """Exclusively created file holding the owner's token; its mtime is the heartbeat. Publication stays atomic, so a lock wrongly broken (hosts whose clocks disagree by more than _LOCK_STALE_SECONDS) costs a duplicate download, not a corrupt cache."""
+
+    def __init__(self, path):
+        self.path = path
+        self.token = _unique_suffix()
+        self._stopping = threading.Event()
+        self._heartbeat = threading.Thread(target=self._beat, daemon=True)
+
+    def __enter__(self):
+        announced = False
+        while True:
+            try:
+                descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    age = time.time() - os.stat(self.path).st_mtime
+                except FileNotFoundError:
+                    continue
+                if age > _LOCK_STALE_SECONDS:
+                    print(f"conta: taking over {self.path}, its holder stopped refreshing it {age:.0f} s ago", file=sys.stderr)
+                    self.path.unlink(missing_ok=True)
+                    continue
+                if not announced:
+                    print(f"conta: waiting for {self.path}, held by {_printable(self._holder())}", file=sys.stderr)
+                    announced = True
+                time.sleep(_LOCK_POLL_SECONDS)
+                continue
+            except OSError as error:
+                raise ContaError(f"conta: cannot create {self.path}: {error}") from error
+            with os.fdopen(descriptor, "w") as file:
+                file.write(self.token)
+            self._heartbeat.start()
+            return self
+
+    def __exit__(self, *exception):
+        self._stopping.set()
+        self._heartbeat.join()
+        if self._holder() == self.token:
+            self.path.unlink(missing_ok=True)
+
+    def _beat(self):
+        while not self._stopping.wait(_LOCK_HEARTBEAT_SECONDS):
+            try:
+                os.utime(self.path)
+            except OSError:
+                pass
+
+    def _holder(self):
+        try:
+            return self.path.read_text(errors="replace")
+        except OSError:
+            return ""
+
+
 def _parse_json(data):
     try:
         return json.loads(data.decode("utf-8"))
@@ -523,40 +582,51 @@ def _search_directories(config):
             yield search_path / name / "data"
 
 
+def _lookup(config, session, directory, sha1, target, report, in_memory):
+    path = directory / sha1
+    if path.exists():
+        if _is_lfs_pointer(path):
+            report.append(f"{path}: git-lfs pointer, not the blob; run \"git lfs pull\" in its checkout")
+        else:
+            return _plain_result(path, in_memory)
+    compressed = Path(f"{path}.gz")
+    if compressed.exists():
+        if not session.cached_index_loaded:
+            _load_cached_index(config, session)
+        entry = _find_entry(session, sha1)
+        if not in_memory:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        result, failure = _decode_gzip(compressed, sha1, entry.sha256 if entry else "", None if in_memory else target)
+        if failure is None:
+            return result
+        report.append(f"{compressed}: {failure}")
+    return None
+
+
 def _acquire_one(config, session, reference, in_memory=False):
     sha1 = _reference_hash(reference)
     target = _cache_path(config, sha1)
     report = []
     for directory in _search_directories(config):
-        path = directory / sha1
-        if path.exists():
-            if _is_lfs_pointer(path):
-                report.append(f"{path}: git-lfs pointer, not the blob; run \"git lfs pull\" in its checkout")
-            else:
-                return _plain_result(path, in_memory)
-        compressed = Path(f"{path}.gz")
-        if compressed.exists():
-            if not session.cached_index_loaded:
-                _load_cached_index(config, session)
-            entry = _find_entry(session, sha1)
-            if not in_memory:
-                target.parent.mkdir(parents=True, exist_ok=True)
-            result, failure = _decode_gzip(compressed, sha1, entry.sha256 if entry else "", None if in_memory else target)
-            if failure is None:
-                return result
-            report.append(f"{compressed}: {failure}")
+        result = _lookup(config, session, directory, sha1, target, report, in_memory)
+        if result is not None:
+            return result
     target.parent.mkdir(parents=True, exist_ok=True)
-    if not session.cached_index_loaded:
-        _load_cached_index(config, session)
-    for index in list(session.indexes):
-        result = _try_index(session, index, sha1, target, report, in_memory)
+    with _DownloadLock(Path(f"{target}.lock")):
+        result = _lookup(config, session, target.parent, sha1, target, [], in_memory)
         if result is not None:
             return result
-    while session.next_entry_point < len(config.entry_points):
-        result = _visit_entry_point(config, session, sha1, target, report, in_memory)
-        if result is not None:
-            return result
-    raise ContaError(_failure_message(session, sha1, report))
+        if not session.cached_index_loaded:
+            _load_cached_index(config, session)
+        for index in list(session.indexes):
+            result = _try_index(session, index, sha1, target, report, in_memory)
+            if result is not None:
+                return result
+        while session.next_entry_point < len(config.entry_points):
+            result = _visit_entry_point(config, session, sha1, target, report, in_memory)
+            if result is not None:
+                return result
+        raise ContaError(_failure_message(session, sha1, report))
 
 
 def _wanted(references):

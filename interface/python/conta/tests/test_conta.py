@@ -10,6 +10,7 @@ import http.server
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -197,6 +198,7 @@ def test_download_hash_mismatch(tmp_path):
         conta.resolve(ABC_SHA1, config(tmp_path, store=store))
     assert not (tmp_path / "cache" / ABC_SHA1).exists()
     assert not list((tmp_path / "cache").glob("*.partial.*"))
+    assert not list((tmp_path / "cache").glob("*.lock"))
 
 
 def test_batch_all_or_nothing(tmp_path):
@@ -270,6 +272,20 @@ def test_cache_interop_python_to_cpp(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert Path(result.stdout.strip()) == python_path
+
+
+def test_cpp_waits_for_python_lock(tmp_path):
+    cli = conta_cli()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    with conta._DownloadLock(cache / f"{ABC_SHA1}.lock"):
+        process = subprocess.Popen([str(cli), ABC_SHA1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=cli_environment(cache))
+        assert "conta: waiting for" in process.stderr.readline()
+        write_store_blob(cache, ABC_SHA1, b"abc")
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 0, stderr
+    assert Path(stdout.strip()) == cache / ABC_SHA1
+    assert not list(cache.glob("*.lock"))
 
 
 def test_default_cache_path_cpp(tmp_path):
@@ -663,7 +679,8 @@ def test_interrupted_gzip_download_leaves_no_partial(tmp_path, monkeypatch):
     assert not list(cache.glob("*.partial.*"))
 
 
-def test_concurrent_memory_and_path_publication(tmp_path):
+def test_concurrent_memory_and_path_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(conta, "_LOCK_POLL_SECONDS", 0.05)
     settings = gzip_store(tmp_path)
     with ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(lambda api: api(ABC_SHA1, settings), [conta.load, conta.resolve, conta.load, conta.resolve]))
@@ -673,6 +690,65 @@ def test_concurrent_memory_and_path_publication(tmp_path):
     if (cache / f"{ABC_SHA1}.gz").exists():
         assert gzip.decompress((cache / f"{ABC_SHA1}.gz").read_bytes()) == b"abc"
     assert not list(cache.glob("*.partial.*"))
+
+
+def test_concurrent_downloads_fetch_once(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    write_store_blob(store, ABC_SHA1, b"abc")
+    settings = config(tmp_path, store=store)
+    stream, fetched = conta._stream, []
+
+    def slow(url, output, digests=()):
+        if url.endswith(ABC_SHA1):
+            fetched.append(url)
+            time.sleep(0.5)
+        return stream(url, output, digests)
+
+    monkeypatch.setattr(conta, "_stream", slow)
+    monkeypatch.setattr(conta, "_LOCK_POLL_SECONDS", 0.05)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        paths = list(executor.map(lambda _: conta.resolve(ABC_SHA1, settings), range(4)))
+    assert len(fetched) == 1
+    assert all(path.read_bytes() == b"abc" for path in paths)
+    cache = tmp_path / "cache"
+    assert not list(cache.glob("*.lock")) and not list(cache.glob("*.partial.*"))
+
+
+def test_stale_lock_is_taken_over(tmp_path):
+    store = tmp_path / "store"
+    write_store_blob(store, ABC_SHA1, b"abc")
+    lock = tmp_path / "cache" / f"{ABC_SHA1}.lock"
+    write_store_blob(lock.parent, lock.name, b"1-crashed")
+    stale = time.time() - 2 * conta._LOCK_STALE_SECONDS
+    os.utime(lock, (stale, stale))
+    assert conta.resolve(ABC_SHA1, config(tmp_path, store=store)).read_bytes() == b"abc"
+    assert not lock.exists()
+
+
+def test_heartbeat_keeps_lock_and_release_spares_replaced_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(conta, "_LOCK_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(conta, "_LOCK_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(conta, "_LOCK_STALE_SECONDS", 0.5)
+    cache = tmp_path / "cache"
+    lock = cache / f"{ABC_SHA1}.lock"
+    cache.mkdir()
+    acquired = threading.Event()
+
+    def hold():
+        with conta._DownloadLock(lock):
+            acquired.set()
+            time.sleep(2)
+            write_store_blob(cache, ABC_SHA1, b"abc")
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    acquired.wait()
+    assert conta.resolve(ABC_SHA1, config(tmp_path)).read_bytes() == b"abc"  # without entry points only the holder's copy can satisfy it
+    holder.join()
+    assert not lock.exists()
+    with conta._DownloadLock(lock):
+        lock.write_text("replaced")
+    assert lock.read_text() == "replaced"
 
 
 @pytest.mark.parametrize("suffix", ["?token=value", "?token=value#part", "#part"])

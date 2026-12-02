@@ -2,7 +2,7 @@
 #define CONTA_CONTA_H
 // conta: client for the sha1 content-addressed asset store; index contract (format 1): interface/python/conta/README.md
 // C++17, optional zlib for gzip decoding; downloads via the curl CLI.
-// A sha1 resolves from the cache, then read-only search paths (plain or gzip in each), then the index; downloads are verified against the sha1 and the sha256 the index lists.
+// A sha1 resolves from the cache, then read-only search paths (plain or gzip in each), then the index; downloads are verified against the sha1 and the sha256 the index lists, and deduplicated across threads, processes and hosts through <sha1>.lock.
 // CONTA_CACHE: writable cache directory. CONTA_SEARCH_PATH: additional read-only directories, separated by ':' on Unix or ';' on Windows; each <dir> is searched as <dir>, <dir>/data and <dir>/<name>/data for its subdirectories in byte order.
 
 #include <algorithm>
@@ -35,6 +35,13 @@
 #else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+#if !defined(__wasi__) // WASI has neither threads nor downloads, so it takes no download lock
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #endif
 
 namespace conta{
@@ -819,6 +826,88 @@ namespace conta{
             std::snprintf(random_hex, sizeof(random_hex), "%08x", static_cast<unsigned int>(device()));
             return std::to_string(process_id()) + "-" + random_hex;
         }
+#if !defined(__wasi__)
+        constexpr std::chrono::milliseconds LOCK_POLL_INTERVAL{1000};
+        constexpr std::chrono::milliseconds LOCK_HEARTBEAT_INTERVAL{5000};
+        constexpr std::chrono::milliseconds LOCK_STALE_AFTER{30000};
+        // Exclusively created file holding the owner's token; its mtime is the heartbeat. Publication stays atomic, so a lock wrongly broken (hosts whose clocks disagree by more than LOCK_STALE_AFTER) costs a duplicate download, not a corrupt cache.
+        struct DownloadLock{
+            std::filesystem::path path;
+            std::string token;
+            std::mutex mutex;
+            std::condition_variable stop_condition;
+            bool stopping = false;
+            std::thread heartbeat;
+            ~DownloadLock(){
+                if(!heartbeat.joinable()){
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> guard(mutex);
+                    stopping = true;
+                }
+                stop_condition.notify_one();
+                heartbeat.join();
+                std::string holder;
+                std::error_code error_code;
+                if(read_file(path, holder) && holder == token){
+                    std::filesystem::remove(path, error_code);
+                }
+            }
+        };
+        inline bool acquire_lock(DownloadLock& lock, const std::filesystem::path& path, std::string& error_output, std::chrono::milliseconds poll_interval = LOCK_POLL_INTERVAL, std::chrono::milliseconds heartbeat_interval = LOCK_HEARTBEAT_INTERVAL, std::chrono::milliseconds stale_after = LOCK_STALE_AFTER){
+            lock.path = path;
+            lock.token = unique_suffix();
+            bool announced = false;
+            while(true){
+                errno = 0;
+#if defined(_WIN32)
+                std::FILE* file = _wfopen(path.c_str(), L"wx");
+#else
+                std::FILE* file = std::fopen(path.c_str(), "wx");
+#endif
+                if(file != nullptr){
+                    bool written = std::fwrite(lock.token.data(), 1, lock.token.size(), file) == lock.token.size();
+                    if(std::fclose(file) != 0 || !written){
+                        std::error_code error_code;
+                        std::filesystem::remove(path, error_code);
+                        error_output = "conta: failed to write " + path.string();
+                        return false;
+                    }
+                    lock.heartbeat = std::thread([&lock, heartbeat_interval](){
+                        std::unique_lock<std::mutex> guard(lock.mutex);
+                        while(!lock.stop_condition.wait_for(guard, heartbeat_interval, [&lock](){ return lock.stopping; })){
+                            std::error_code error_code;
+                            std::filesystem::last_write_time(lock.path, std::filesystem::file_time_type::clock::now(), error_code);
+                        }
+                    });
+                    return true;
+                }
+                if(errno != EEXIST){
+                    error_output = "conta: cannot create " + path.string() + ": " + std::strerror(errno);
+                    return false;
+                }
+                std::error_code error_code;
+                std::filesystem::file_time_type modified = std::filesystem::last_write_time(path, error_code);
+                if(error_code){
+                    continue;
+                }
+                std::filesystem::file_time_type::duration age = std::filesystem::file_time_type::clock::now() - modified;
+                if(age > stale_after){
+                    std::cerr << "conta: taking over " << path.string() << ", its holder stopped refreshing it " << std::chrono::duration_cast<std::chrono::seconds>(age).count() << " s ago" << std::endl;
+                    std::filesystem::remove(path, error_code);
+                    continue;
+                }
+                if(!announced){
+                    std::string holder;
+                    read_file(path, holder);
+                    std::cerr << "conta: waiting for " << path.string() << ", held by " << printable(holder) << std::endl;
+                    announced = true;
+                }
+                std::this_thread::sleep_for(poll_interval);
+            }
+        }
+#endif
         inline int command_exit_code(int status){
 #if defined(_WIN32) || defined(__wasi__)
             return status;
@@ -1297,6 +1386,37 @@ namespace conta{
             }
             return true;
         }
+        enum class Lookup{MISSING, FOUND, FAILED};
+        inline Lookup lookup_directory(const Config& config, Session& session, const std::filesystem::path& directory, const std::string& sha1, const std::filesystem::path& target, std::vector<std::uint8_t>* bytes_output, std::string& path_output, std::string& error_output, std::vector<std::string>& report){
+            std::filesystem::path path = directory / sha1;
+            if(std::filesystem::exists(path)){
+                if(is_lfs_pointer(path)){
+                    report.push_back(path.string() + ": is a git-lfs pointer file, not the blob; run git lfs pull in its checkout");
+                }
+                else{
+                    path_output = path.string();
+                    return read_blob(path, bytes_output, error_output) ? Lookup::FOUND : Lookup::FAILED;
+                }
+            }
+            std::filesystem::path gzip_path = path;
+            gzip_path += ".gz";
+            if(std::filesystem::exists(gzip_path)){
+                if(!session.cached_index_loaded){
+                    load_cached_index(config, session);
+                }
+                const Entry* entry = find_entry(session, sha1);
+                if(bytes_output == nullptr && !prepare_cache(config, error_output)){
+                    return Lookup::FAILED;
+                }
+                std::string failure;
+                if(decode_gzip(gzip_path, sha1, entry == nullptr ? "" : entry->sha256, target, bytes_output, failure)){
+                    path_output = target.string();
+                    return Lookup::FOUND;
+                }
+                report.push_back(gzip_path.string() + ": " + failure);
+            }
+            return Lookup::MISSING;
+        }
         inline bool resolve_one(const Config& config, Session& session, const std::string& reference, std::string& path_output, std::string& error_output, std::vector<std::uint8_t>* bytes_output = nullptr){
             std::string sha1;
             if(!normalize_reference(reference, sha1, error_output)){
@@ -1311,32 +1431,9 @@ namespace conta{
             std::vector<std::filesystem::path> directories{config.cache};
             std::size_t next_search_path = 0;
             for(std::size_t directory_i = 0; directory_i < directories.size(); directory_i++){
-                std::filesystem::path path = directories[directory_i] / sha1;
-                if(std::filesystem::exists(path)){
-                    if(is_lfs_pointer(path)){
-                        report.push_back(path.string() + ": is a git-lfs pointer file, not the blob; run git lfs pull in its checkout");
-                    }
-                    else{
-                        path_output = path.string();
-                        return read_blob(path, bytes_output, error_output);
-                    }
-                }
-                std::filesystem::path gzip_path = path;
-                gzip_path += ".gz";
-                if(std::filesystem::exists(gzip_path)){
-                    if(!session.cached_index_loaded){
-                        load_cached_index(config, session);
-                    }
-                    const Entry* entry = find_entry(session, sha1);
-                    if(bytes_output == nullptr && !prepare_cache(config, error_output)){
-                        return false;
-                    }
-                    std::string failure;
-                    if(decode_gzip(gzip_path, sha1, entry == nullptr ? "" : entry->sha256, target, bytes_output, failure)){
-                        path_output = target.string();
-                        return true;
-                    }
-                    report.push_back(gzip_path.string() + ": " + failure);
+                Lookup lookup = lookup_directory(config, session, directories[directory_i], sha1, target, bytes_output, path_output, error_output, report);
+                if(lookup != Lookup::MISSING){
+                    return lookup == Lookup::FOUND;
                 }
                 if(directory_i + 1 == directories.size() && next_search_path < config.search_paths.size()){
                     append_search_directories(config.search_paths[next_search_path++], directories);
@@ -1345,6 +1442,19 @@ namespace conta{
             if(!prepare_cache(config, error_output)){
                 return false;
             }
+#if !defined(__wasi__)
+            DownloadLock lock;
+            std::filesystem::path lock_path = target;
+            lock_path += ".lock";
+            if(!acquire_lock(lock, lock_path, error_output)){
+                return false;
+            }
+            std::vector<std::string> recheck_report;
+            Lookup published = lookup_directory(config, session, config.cache, sha1, target, bytes_output, path_output, error_output, recheck_report);
+            if(published != Lookup::MISSING){
+                return published == Lookup::FOUND;
+            }
+#endif
             if(!session.cached_index_loaded){
                 load_cached_index(config, session);
             }

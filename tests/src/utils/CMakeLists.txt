@@ -10,6 +10,7 @@ target_link_libraries(
 )
 gtest_discover_tests(test_utils_typing)
 
+find_package(Threads REQUIRED)
 add_executable(
         test_utils_conta
         conta.cpp
@@ -19,6 +20,7 @@ target_link_libraries(
         PRIVATE
         RLtools::Core
         GTest::gtest_main
+        Threads::Threads
 )
 if(RL_TOOLS_ENABLE_ZLIB)
     target_compile_definitions(test_utils_conta PRIVATE CONTA_ENABLE_ZLIB)

@@ -14,6 +14,8 @@ data = conta.load(reference, compressed_cache=False)  # bytes, keep a plain cach
 
 Both APIs share the same cache directory: `<sha1>` contains the original bytes and `<sha1>.gz` contains gzip bytes. Existing plain files take precedence. When only gzip is cached, `load()` decodes directly into memory; `resolve()` and `load(..., compressed_cache=False)` materialize a verified plain file for subsequent calls. Existing alternate copies are preserved. A cold gzip download retains only the requested cache representation; raw-only sources remain raw, with no local recompression or automatic cache migration.
 
+Threads, processes and hosts sharing a cache download each blob once: on a cache and search-path miss the client exclusively creates `<sha1>.lock` containing its token, refreshes the lock's mtime every 5 s, rechecks the cache, downloads and removes the lock only while it still holds its token. A client finding the lock polls every second, uses the copy published by the holder after the lock disappears, otherwise retries the download under its own lock, and deletes a lock whose mtime is more than 30 s old, so a killed holder blocks others for at most 30 s. Publication stays atomic, so hosts whose clocks disagree by more than that only risk a duplicate download.
+
 To avoid repeated decompression while keeping the memory API, set `CONTA_COMPRESSED_CACHE=0` (default: `1`), or set `Config.compressed_cache=False`. Python's `compressed_cache` keyword overrides the supplied config. Without an explicit config, both APIs use `config_from_environment()`; an explicit config takes precedence over environment settings. The setting changes `load()`'s cache policy, never its returned bytes, and does not change `resolve()`.
 
 ```python

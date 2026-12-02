@@ -2,9 +2,11 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -64,9 +66,10 @@ namespace{
     std::string gzip_entry(const std::string& sha256 = ABC_SHA256){
         return entry(ABC_SHA1, sha256, R"({"id": "local", "size": {"raw": 3, "future": 1, "gz": 23}})");
     }
-    void expect_no_partials(const std::filesystem::path& directory){
+    void expect_no_leftovers(const std::filesystem::path& directory){
         for(const auto& item: std::filesystem::directory_iterator(directory)){
             EXPECT_EQ(item.path().filename().string().find(".partial."), std::string::npos) << item.path();
+            EXPECT_NE(item.path().extension(), ".lock") << item.path();
         }
     }
 }
@@ -136,8 +139,8 @@ TEST(UTILS_CONTA, SEARCH_PATHS_RAW_ORDER_AND_CACHE){
     ASSERT_EQ(path, (scratch / "first" / ABC_SHA1).string());
     ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / ABC_SHA1));
     ASSERT_EQ(read_text(scratch / "first" / (std::string(ABC_SHA1) + ".gz")), "invalid gzip");
-    expect_no_partials(scratch / "first");
-    expect_no_partials(scratch / "second");
+    expect_no_leftovers(scratch / "first");
+    expect_no_leftovers(scratch / "second");
     write_file(scratch / "first" / ABC_SHA1, LFS_POINTER);
     ASSERT_TRUE(conta::resolve(config, ABC_SHA1, path, error)) << error;
     ASSERT_EQ(path, (scratch / "second" / ABC_SHA1).string());
@@ -177,7 +180,7 @@ TEST(UTILS_CONTA, SEARCH_PATHS_MISS_USES_INDEX){
     ASSERT_TRUE(conta::resolve(config, ABC_SHA1, path, error)) << error;
     ASSERT_EQ(path, (scratch / "cache" / ABC_SHA1).string());
     ASSERT_EQ(read_text(path), "abc");
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "cache");
     ASSERT_EQ(read_text(scratch / "extra" / (std::string(ABC_SHA1) + ".gz")), "not gzip");
     ASSERT_FALSE(std::filesystem::exists(scratch / "extra" / ABC_SHA1));
 }
@@ -190,6 +193,7 @@ TEST(UTILS_CONTA, DOWNLOAD_HASH_MISMATCH){
     ASSERT_FALSE(conta::resolve(config, ABC_SHA1, path, error));
     ASSERT_NE(error.find("hash mismatch"), std::string::npos);
     ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / ABC_SHA1));
+    expect_no_leftovers(scratch / "cache");
 }
 
 TEST(UTILS_CONTA, BATCH_ALL_OR_NOTHING){
@@ -539,8 +543,8 @@ TEST(UTILS_CONTA, SEARCH_PATHS_GZIP_PRECEDENCE_AND_MATERIALIZATION){
     ASSERT_EQ(read_text(path), "abc");
     ASSERT_EQ(read_text(compressed), gzip_abc());
     ASSERT_EQ(read_text(scratch / "first" / ABC_SHA1), LFS_POINTER);
-    expect_no_partials(scratch / "first");
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "first");
+    expect_no_leftovers(scratch / "cache");
 }
 
 TEST(UTILS_CONTA, SEARCH_PATHS_INVALID_GZIP_CONTINUES){
@@ -558,8 +562,8 @@ TEST(UTILS_CONTA, SEARCH_PATHS_INVALID_GZIP_CONTINUES){
     ASSERT_EQ(path, (scratch / "second" / EMPTY_SHA1).string());
     ASSERT_EQ(read_text(invalid), gzip_abc());
     ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / EMPTY_SHA1));
-    expect_no_partials(scratch / "first");
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "first");
+    expect_no_leftovers(scratch / "cache");
 }
 
 TEST(UTILS_CONTA, LOAD_GZIP_CACHE_AND_MATERIALIZE){
@@ -580,7 +584,7 @@ TEST(UTILS_CONTA, LOAD_GZIP_CACHE_AND_MATERIALIZE){
     write_file(gzip_path, "corrupt gzip must be ignored while plain is cached");
     ASSERT_TRUE(conta::load(config, ABC_SHA1, bytes, error)) << error;
     ASSERT_EQ(bytes, (std::vector<std::uint8_t>{'a', 'b', 'c'}));
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "cache");
 }
 
 TEST(UTILS_CONTA, LOAD_PLAIN_CACHE_POLICY){
@@ -598,7 +602,7 @@ TEST(UTILS_CONTA, LOAD_PLAIN_CACHE_POLICY){
     write_file(gzip_path, "subsequent loads must use plain");
     ASSERT_TRUE(conta::load(config, ABC_SHA1, bytes, error)) << error;
     ASSERT_EQ(std::filesystem::last_write_time(scratch / "cache" / ABC_SHA1), modified);
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "cache");
 }
 
 TEST(UTILS_CONTA, DOWNLOAD_GZIP_RETAINED_FOR_LOAD){
@@ -614,7 +618,7 @@ TEST(UTILS_CONTA, DOWNLOAD_GZIP_RETAINED_FOR_LOAD){
     config.entry_points.clear();
     std::filesystem::remove_all(scratch / "store");
     ASSERT_TRUE(conta::load(config, ABC_SHA1, bytes, error)) << error;
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "cache");
 }
 
 TEST(UTILS_CONTA, DOWNLOAD_GZIP_RETAINED_PLAIN_FOR_RESOLVE){
@@ -633,8 +637,8 @@ TEST(UTILS_CONTA, DOWNLOAD_GZIP_RETAINED_PLAIN_FOR_RESOLVE){
     ASSERT_EQ(bytes, (std::vector<std::uint8_t>{'a', 'b', 'c'}));
     ASSERT_EQ(read_text(scratch / "plain-load-cache" / ABC_SHA1), "abc");
     ASSERT_FALSE(std::filesystem::exists(scratch / "plain-load-cache" / (std::string(ABC_SHA1) + ".gz")));
-    expect_no_partials(scratch / "cache");
-    expect_no_partials(scratch / "plain-load-cache");
+    expect_no_leftovers(scratch / "cache");
+    expect_no_leftovers(scratch / "plain-load-cache");
 }
 
 TEST(UTILS_CONTA, CORRUPT_GZIP_FALLS_BACK_TO_RAW){
@@ -649,7 +653,7 @@ TEST(UTILS_CONTA, CORRUPT_GZIP_FALLS_BACK_TO_RAW){
     ASSERT_EQ(bytes, (std::vector<std::uint8_t>{'a', 'b', 'c'}));
     ASSERT_EQ(read_text(scratch / "cache" / ABC_SHA1), "abc");
     ASSERT_EQ(read_text(scratch / "cache" / (std::string(ABC_SHA1) + ".gz")), "corrupt cached gzip");
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "cache");
 }
 
 TEST(UTILS_CONTA, GZIP_VERIFIES_ORIGINAL_HASHES){
@@ -663,7 +667,7 @@ TEST(UTILS_CONTA, GZIP_VERIFIES_ORIGINAL_HASHES){
     ASSERT_TRUE(bytes.empty());
     ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / ABC_SHA1));
     ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / (std::string(ABC_SHA1) + ".gz")));
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "cache");
     config.entry_points.clear();
     write_file(scratch / "cache" / (std::string(ABC_SHA1) + ".gz"), gzip_abc());
     ASSERT_FALSE(conta::load(config, ABC_SHA1, bytes, error));
@@ -692,7 +696,7 @@ TEST(UTILS_CONTA, GZIP_STREAM_VALIDATION){
         ASSERT_TRUE(bytes.empty());
         ASSERT_FALSE(conta::resolve(config, ABC_SHA1, path, error));
         ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / ABC_SHA1));
-        expect_no_partials(scratch / "cache");
+        expect_no_leftovers(scratch / "cache");
     }
     std::string double_abc = "abcabc";
     conta::detail::Sha1 sha1;
@@ -740,7 +744,7 @@ TEST(UTILS_CONTA, GZIP_UNAVAILABLE_USES_RAW){
     ASSERT_TRUE(conta::load(config, ABC_SHA1, bytes, error)) << error;
     ASSERT_EQ(bytes, (std::vector<std::uint8_t>{'a', 'b', 'c'}));
     ASSERT_EQ(read_text(scratch / "cache" / ABC_SHA1), "abc");
-    expect_no_partials(scratch / "cache");
+    expect_no_leftovers(scratch / "cache");
 }
 
 TEST(UTILS_CONTA, SEARCH_PATHS_GZIP_UNAVAILABLE){
@@ -757,6 +761,59 @@ TEST(UTILS_CONTA, SEARCH_PATHS_GZIP_UNAVAILABLE){
     ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / ABC_SHA1));
 }
 #endif
+
+TEST(UTILS_CONTA, LOCK_WAITS_FOR_HOLDER){
+    std::filesystem::path scratch = scratch_directory();
+    conta::Config config = index_config(scratch, {});
+    std::filesystem::create_directories(config.cache);
+    std::filesystem::path lock_path = scratch / "cache" / (std::string(ABC_SHA1) + ".lock");
+    std::string path, error, lock_error;
+    std::future<bool> waiter;
+    {
+        conta::detail::DownloadLock lock;
+        ASSERT_TRUE(conta::detail::acquire_lock(lock, lock_path, lock_error)) << lock_error;
+        waiter = std::async(std::launch::async, [&](){ return conta::resolve(config, ABC_SHA1, path, error); });
+        ASSERT_EQ(waiter.wait_for(std::chrono::milliseconds(1500)), std::future_status::timeout);
+        write_file(scratch / "cache" / ABC_SHA1, "abc");
+    }
+    ASSERT_TRUE(waiter.get()) << error;
+    ASSERT_EQ(path, (scratch / "cache" / ABC_SHA1).string());
+    expect_no_leftovers(scratch / "cache");
+}
+
+TEST(UTILS_CONTA, STALE_LOCK_TAKEN_OVER){
+    std::filesystem::path scratch = scratch_directory();
+    write_file(scratch / "store" / ABC_SHA1, "abc");
+    conta::Config config = index_config(scratch, {publish(scratch / "site", index_text(local_shard(scratch / "store"), entry(ABC_SHA1, ABC_SHA256)))});
+    std::filesystem::path lock_path = scratch / "cache" / (std::string(ABC_SHA1) + ".lock");
+    write_file(lock_path, "1-crashed");
+    std::filesystem::last_write_time(lock_path, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+    std::string path, error;
+    ASSERT_TRUE(conta::resolve(config, ABC_SHA1, path, error)) << error;
+    ASSERT_EQ(read_text(path), "abc");
+    expect_no_leftovers(scratch / "cache");
+}
+
+TEST(UTILS_CONTA, LOCK_HEARTBEAT_AND_RELEASE){
+    std::filesystem::path scratch = scratch_directory();
+    std::filesystem::path lock_path = scratch / "blob.lock";
+    constexpr std::chrono::milliseconds POLL{20}, HEARTBEAT{50}, STALE{500};
+    std::string error, waiting_error;
+    {
+        conta::detail::DownloadLock waiting_lock;
+        std::future<bool> waiter;
+        {
+            conta::detail::DownloadLock lock;
+            ASSERT_TRUE(conta::detail::acquire_lock(lock, lock_path, error, POLL, HEARTBEAT, STALE)) << error;
+            waiter = std::async(std::launch::async, [&](){ return conta::detail::acquire_lock(waiting_lock, lock_path, waiting_error, POLL, HEARTBEAT, STALE); });
+            ASSERT_EQ(waiter.wait_for(4 * STALE), std::future_status::timeout);
+        }
+        ASSERT_TRUE(waiter.get()) << waiting_error;
+        ASSERT_EQ(read_text(lock_path), waiting_lock.token);
+        write_file(lock_path, "replaced");
+    }
+    ASSERT_EQ(read_text(lock_path), "replaced");
+}
 
 TEST(UTILS_CONTA, NETWORK_INDEX){
     const char* enabled = std::getenv("RL_TOOLS_TEST_CONTA_NETWORK");
