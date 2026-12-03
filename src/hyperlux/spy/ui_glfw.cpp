@@ -342,6 +342,8 @@ namespace rl_tools::hyperlux::spy::ui::glfw {
             release_graphics(window);
         }
         glfwDestroyWindow(window->handle);
+        // Cocoa only removes the destroyed window from the screen while processing events, which nothing does after close.
+        glfwPollEvents();
         delete window;
         // GLFW has no initialization ownership query; terminating it would also destroy the host application's windows.
     }
