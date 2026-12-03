@@ -148,6 +148,13 @@ class IngestionTests(unittest.TestCase):
                 self.assertIn(str(self.version / "shards.json"), result.stderr)
                 self.assertFalse(self.checkout.exists())
 
+    def test_shard_table_needs_an_implemented_type_matching_its_url(self):
+        for spec in ({"type": "hugginface", "url": "https://example.test/{sha1}"}, {"url": "https://example.test/{sha1}"}, {"type": "file", "url": "https://example.test/{sha1}"}, {"type": "http", "url": "https://example.test/blob"}):
+            with self.subTest(spec=spec):
+                (self.version / "shards.json").write_text(json.dumps({"primary": spec}))
+                result = self.run_cli("build", success=False)
+                self.assertIn("shard primary needs a type the clients implement (file, http, huggingface)", result.stderr)
+
     def test_wrong_index_path_is_reported(self):
         for command, args in (("ingest", ("primary", self.checkout, self.input)), ("scan", ("primary", self.checkout)), ("build", ()), ("check", ())):
             with self.subTest(command=command):
@@ -817,7 +824,7 @@ class ClientRoundTripTests(unittest.TestCase):
         self.version = self.root / "version" / "1"
         self.version.mkdir(parents=True)
         (self.version / "meta.json").write_text(json.dumps({"format": 1, "index": {"location": "generated/index.json"}}))
-        (self.version / "shards.json").write_text(json.dumps({"local": {"type": "http", "url": (checkout / "data").as_uri() + "/{sha1}"}}))
+        (self.version / "shards.json").write_text(json.dumps({"local": {"type": "file", "url": (checkout / "data").as_uri() + "/{sha1}"}}))
         self.payload = b"a blob served through a generated index" * 1000
         source = self.root / "blob.bin"
         source.write_bytes(self.payload)

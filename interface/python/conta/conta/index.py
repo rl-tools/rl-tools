@@ -19,7 +19,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from conta import ContaError, _LFS_POINTER_PREFIX, _is_hex
+from conta import ContaError, _LFS_POINTER_PREFIX, _PROTOCOL_SCHEMES, _is_hex
 
 INDEX_LOCATION = "generated/index.json"
 VERSION_NAME = re.compile(r"^[1-9][0-9]*$")
@@ -55,8 +55,8 @@ def load_shard_table(directory):
         raise ContaError(f"{path}: no shards")
     for shard, spec in shards.items():
         url = spec.get("url", "")
-        if not spec.get("type") or ("{sha1}" not in url and "{sha256}" not in url):
-            raise ContaError(f"{path}: shard {shard} needs a type and a url with {{sha1}} or {{sha256}}")
+        if spec.get("type") not in _PROTOCOL_SCHEMES or url.partition(":")[0] not in _PROTOCOL_SCHEMES[spec["type"]] or ("{sha1}" not in url and "{sha256}" not in url):
+            raise ContaError(f"{path}: shard {shard} needs a type the clients implement ({', '.join(_PROTOCOL_SCHEMES)}) and a url of that type with {{sha1}} or {{sha256}}")
     return shards
 
 

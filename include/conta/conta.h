@@ -3,7 +3,7 @@
 // conta: client for the sha1 content-addressed asset store; index contract (format 1): interface/python/conta/README.md
 // C++17, optional zlib for gzip decoding; downloads via the curl CLI.
 // A sha1 resolves from the cache, then read-only search paths (plain or gzip in each), then the index; downloads are verified against the sha1 and the sha256 the index lists, and deduplicated across threads, processes and hosts through <sha1>.lock.
-// CONTA_CACHE: writable cache directory. CONTA_SEARCH_PATH: additional read-only directories, separated by ':' on Unix or ';' on Windows; each <dir> is searched as <dir>, <dir>/data and <dir>/<name>/data for its subdirectories in byte order.
+// CONTA_CACHE: writable cache directory. CONTA_SEARCH_PATH: additional read-only directories, separated by ':' on Unix or ';' on Windows; each <dir> is searched as <dir>, <dir>/data and <dir>/<name>/data for its subdirectories in byte order. CONTA_SHARDS: whitespace-separated directories or file://, http(s):// and huggingface:// locations copied into the cache before the index is consulted; without a {sha1} or {sha256} placeholder /{sha1} is appended. HF_TOKEN (or huggingface_hub's token file) authenticates requests to HF_ENDPOINT.
 
 #include <algorithm>
 #include <csignal>
@@ -57,6 +57,9 @@ namespace conta{
         std::vector<std::string> entry_points = default_entry_points();
         bool compressed_cache = true;
         std::vector<std::string> search_paths;
+        std::vector<std::string> shards;
+        std::string huggingface_endpoint = "https://huggingface.co";
+        std::string huggingface_token;
     };
     namespace detail{
         template <std::size_t T_WORDS>
@@ -599,11 +602,15 @@ namespace conta{
             std::string description;
             std::string notice;
         };
+        struct ShardSource{
+            std::string type;
+            std::string url;
+        };
         struct Index{
             std::string source;
             std::string sha256;
             std::size_t entry_count = 0;
-            std::map<std::string, std::string> shard_urls;
+            std::map<std::string, ShardSource> shard_table;
             std::map<std::string, Entry> entries;
         };
         inline bool parse_meta(const std::string& text, Meta& meta){
@@ -643,15 +650,18 @@ namespace conta{
                         if(!reader.next_is('{')){
                             return reader.skip_value(2);
                         }
-                        std::string url;
+                        ShardSource source;
                         bool shard_parsed = reader.parse_object(2, [&](const std::string& shard_key){
+                            if(shard_key == "type"){
+                                return reader.parse_string_or_skip(source.type, 3);
+                            }
                             if(shard_key == "url"){
-                                return reader.parse_string_or_skip(url, 3);
+                                return reader.parse_string_or_skip(source.url, 3);
                             }
                             return reader.skip_value(3);
                         });
-                        if(shard_parsed && !url.empty()){
-                            index.shard_urls[shard] = url;
+                        if(shard_parsed){
+                            index.shard_table[shard] = source;
                         }
                         return shard_parsed;
                     });
@@ -944,28 +954,90 @@ namespace conta{
             }
             return described;
         }
-        inline bool run_curl(const std::string& url, const std::filesystem::path& output, bool quiet, std::string& failure_output){
+        inline bool run_curl(const std::string& url, const std::filesystem::path& output, bool quiet, const std::string& authorization, std::string& failure_output){
 #if (defined(__APPLE__) && TARGET_OS_IOS) || defined(__wasi__)
             failure_output = "downloads are unavailable on iOS and WASI; bundle the asset in a CONTA_SEARCH_PATH directory";
             return false;
 #else
-            std::string quoted_url, quoted_output;
+            std::string quoted_url, quoted_output, quoted_header;
+            std::filesystem::path header = output;
+            header += ".header";
             if(!shell_quote(url, quoted_url)){
                 failure_output = "unsupported character in the URL";
                 return false;
             }
-            if(!shell_quote(output.string(), quoted_output)){
+            if(!shell_quote(output.string(), quoted_output) || !shell_quote(header.string(), quoted_header)){
                 failure_output = "unsupported character in the path " + output.string();
                 return false;
             }
-            std::string command = std::string("curl -f -L -g ") + (quiet ? "-sS " : "") + "--retry 3 --connect-timeout 15 --speed-limit 1024 --speed-time 60 -o " + quoted_output + " " + quoted_url;
-            int code = command_exit_code(std::system(command.c_str()));
+            std::error_code error_code;
+            if(!authorization.empty()){ // a file keeps the token out of curl's command line, which other users can list
+                std::ofstream(header, std::ios::binary).close();
+                std::filesystem::permissions(header, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, error_code);
+                std::ofstream file(header, std::ios::binary);
+                file << "Authorization: " << authorization << "\n";
+                file.close();
+                if(error_code || !file){
+                    std::filesystem::remove(header, error_code);
+                    failure_output = "failed to write " + header.string();
+                    return false;
+                }
+            }
+            std::string command = std::string("curl -f -L -g ") + (quiet ? "-sS " : "") + (authorization.empty() ? "" : "-H @" + quoted_header + " ") + "--retry 3 --connect-timeout 15 --speed-limit 1024 --speed-time 60 -o " + quoted_output + " " + quoted_url;
+            int status = std::system(command.c_str());
+            std::filesystem::remove(header, error_code);
+            int code = command_exit_code(status);
             if(code != 0){
                 failure_output = curl_failure(code);
                 return false;
             }
             return true;
 #endif
+        }
+        inline std::string authorization(const Config& config, const std::string& protocol, const std::string& url){
+            std::string endpoint = config.huggingface_endpoint;
+            while(!endpoint.empty() && endpoint.back() == '/'){
+                endpoint.pop_back();
+            }
+            if(protocol != "huggingface" || config.huggingface_token.empty() || url.rfind(endpoint + "/", 0) != 0){
+                return "";
+            }
+            return "Bearer " + config.huggingface_token;
+        }
+        inline bool protocol_accepts(const std::string& protocol, const std::string& url){
+            std::string scheme = url.substr(0, url.find(':'));
+            if(protocol == "file"){
+                return scheme == "file";
+            }
+            return (protocol == "http" || protocol == "huggingface") && (scheme == "http" || scheme == "https");
+        }
+        inline bool transfer(const std::string& url, const std::filesystem::path& output, const std::string& announcement, const std::string& authorization, std::string& failure_output){
+            if(url.rfind("file://", 0) == 0){
+                std::string path = url.substr(7);
+#if defined(_WIN32)
+                if(path.size() > 2 && path[2] == ':'){
+                    path.erase(0, 1);
+                }
+#endif
+                std::error_code error_code;
+                if(!std::filesystem::is_regular_file(path, error_code)){
+                    failure_output = "file not found";
+                    return false;
+                }
+                if(!announcement.empty()){
+                    std::cerr << announcement << std::endl;
+                }
+                std::filesystem::copy_file(path, output, error_code);
+                if(error_code){
+                    failure_output = "failed to copy " + path + ": " + error_code.message();
+                    return false;
+                }
+                return true;
+            }
+            if(!announcement.empty()){
+                std::cerr << announcement << std::endl;
+            }
+            return run_curl(url, output, announcement.empty(), authorization, failure_output);
         }
         constexpr bool gzip_supported(){
 #if defined(RL_TOOLS_ENABLE_ZLIB) || defined(CONTA_ENABLE_ZLIB)
@@ -1155,13 +1227,15 @@ namespace conta{
             std::size_t query = url.find_first_of("?#");
             return url.substr(0, query) + ".gz" + (query == std::string::npos ? std::string() : url.substr(query));
         }
-        inline bool fetch_gzip(const std::string& url, const std::string& sha1, const std::string& sha256, const std::string& description, const std::filesystem::path& target, std::vector<std::uint8_t>* bytes_output, std::string& failure_output){
+        inline std::string download_announcement(const std::string& url, const std::string& sha1, const std::string& description){
+            return "conta: downloading " + sha1 + (description.empty() ? std::string() : " (" + printable(description) + ")") + " from " + url;
+        }
+        inline bool fetch_gzip(const std::string& url, const std::string& authorization, const std::string& sha1, const std::string& sha256, const std::string& description, const std::filesystem::path& target, std::vector<std::uint8_t>* bytes_output, std::string& failure_output){
             std::filesystem::path gzip_target = target;
             gzip_target += ".gz";
             std::filesystem::path temporary = gzip_target;
             temporary += ".partial." + unique_suffix();
-            std::cerr << "conta: downloading " << sha1 << (description.empty() ? std::string() : " (" + printable(description) + ")") << " from " << url << std::endl;
-            bool fetched = run_curl(url, temporary, false, failure_output) && decode_gzip(temporary, sha1, sha256, target, bytes_output, failure_output);
+            bool fetched = transfer(url, temporary, download_announcement(url, sha1, description), authorization, failure_output) && decode_gzip(temporary, sha1, sha256, target, bytes_output, failure_output);
             if(fetched && bytes_output != nullptr){
                 fetched = publish_file(temporary, gzip_target, failure_output);
                 if(!fetched){
@@ -1172,12 +1246,11 @@ namespace conta{
             std::filesystem::remove(temporary, error_code);
             return fetched;
         }
-        inline bool fetch_blob(const std::string& url, const std::string& sha1, const std::string& sha256, const std::string& description, const std::filesystem::path& target, std::string& failure_output){
+        inline bool fetch_blob(const std::string& url, const std::string& authorization, const std::string& sha1, const std::string& sha256, const std::string& description, const std::filesystem::path& target, std::string& failure_output){
             std::filesystem::path temporary = target;
             temporary += ".partial." + unique_suffix();
-            std::cerr << "conta: downloading " << sha1 << (description.empty() ? std::string() : " (" + printable(description) + ")") << " from " << url << std::endl;
             std::error_code error_code;
-            if(!run_curl(url, temporary, false, failure_output)){
+            if(!transfer(url, temporary, download_announcement(url, sha1, description), authorization, failure_output)){
                 std::filesystem::remove(temporary, error_code);
                 return false;
             }
@@ -1223,7 +1296,28 @@ namespace conta{
             }
             return nullptr;
         }
-        inline bool try_index(Session& session, const Index& index, const std::string& sha1, const std::filesystem::path& target, std::vector<std::uint8_t>* bytes_output, std::vector<std::string>& report){
+        inline bool try_location(const Config& config, Session& session, const std::string& protocol, const std::string& url, bool gzip_advertised, const std::string& sha1, const std::string& sha256, const std::string& description, const std::filesystem::path& target, std::vector<std::uint8_t>* bytes_output, std::vector<std::string>& report){
+            std::string header = authorization(config, protocol, url);
+            std::string failure;
+            if(gzip_supported() && gzip_advertised){
+                std::string gzip_url = compressed_location(url);
+                if(session.attempted_urls.insert(gzip_url).second){
+                    if(fetch_gzip(gzip_url, header, sha1, sha256, description, target, bytes_output, failure)){
+                        return true;
+                    }
+                    report.push_back(gzip_url + ": " + failure);
+                }
+            }
+            if(!session.attempted_urls.insert(url).second){
+                return false;
+            }
+            if(fetch_blob(url, header, sha1, sha256, description, target, failure) && read_blob(target, bytes_output, failure)){
+                return true;
+            }
+            report.push_back(url + ": " + failure);
+            return false;
+        }
+        inline bool try_index(const Config& config, Session& session, const Index& index, const std::string& sha1, const std::filesystem::path& target, std::vector<std::uint8_t>* bytes_output, std::vector<std::string>& report){
             auto found = index.entries.find(sha1);
             if(found == index.entries.end()){
                 report.push_back(index.source + ": does not list it");
@@ -1234,35 +1328,116 @@ namespace conta{
                 report.push_back(index.source + ": lists no location");
             }
             for(const ShardLocation& shard: entry.shards){
-                auto url_template = index.shard_urls.find(shard.id);
-                if(url_template == index.shard_urls.end()){
+                auto source = index.shard_table.find(shard.id);
+                if(source == index.shard_table.end()){
                     report.push_back(index.source + ": shard " + shard.id + " is not in its shard table");
                     continue;
                 }
+                const std::string& type = source->second.type;
+                if(type != "file" && type != "http" && type != "huggingface"){
+                    report.push_back(index.source + ": skipped shard " + shard.id + ", unsupported type " + (type.empty() ? "(none)" : type));
+                    continue;
+                }
                 std::string url;
-                if(!shard_location(url_template->second, sha1, entry.sha256, url)){
-                    report.push_back(index.source + ": skipped shard " + shard.id + ", unsupported url " + url_template->second);
+                if(!shard_location(source->second.url, sha1, entry.sha256, url) || !protocol_accepts(type, url)){
+                    report.push_back(index.source + ": skipped shard " + shard.id + ", unsupported url " + source->second.url + " for type " + type);
                     continue;
                 }
-                std::string failure;
-                if(gzip_supported() && std::find(shard.compressed.begin(), shard.compressed.end(), "gz") != shard.compressed.end()){
-                    std::string gzip_url = compressed_location(url);
-                    if(session.attempted_urls.insert(gzip_url).second){
-                        if(fetch_gzip(gzip_url, sha1, entry.sha256, entry.description, target, bytes_output, failure)){
-                            return true;
-                        }
-                        report.push_back(gzip_url + ": " + failure);
-                    }
-                }
-                if(!session.attempted_urls.insert(url).second){
-                    continue;
-                }
-                if(fetch_blob(url, sha1, entry.sha256, entry.description, target, failure) && read_blob(target, bytes_output, failure)){
+                bool gzip_advertised = std::find(shard.compressed.begin(), shard.compressed.end(), "gz") != shard.compressed.end();
+                if(try_location(config, session, type, url, gzip_advertised, sha1, entry.sha256, entry.description, target, bytes_output, report)){
                     return true;
                 }
-                report.push_back(url + ": " + failure);
             }
             return false;
+        }
+        inline bool configured_shard_location(const Config& config, const std::string& shard, const std::string& sha1, const std::string& sha256, std::string& protocol_output, std::string& url_output, std::string& failure_output){
+            std::string location = shard;
+            if(location.find("{sha1}") == std::string::npos && location.find("{sha256}") == std::string::npos){
+                while(!location.empty() && location.back() == '/'){
+                    location.pop_back();
+                }
+                location += "/{sha1}";
+            }
+            std::size_t scheme_end = location.find(':');
+            std::string scheme = scheme_end == std::string::npos ? std::string() : location.substr(0, scheme_end);
+            bool has_scheme = scheme.size() >= 2 && ((scheme[0] >= 'a' && scheme[0] <= 'z') || (scheme[0] >= 'A' && scheme[0] <= 'Z')); // one letter is a Windows drive
+            for(char character: scheme){
+                has_scheme = has_scheme && (is_alphanumeric(character) || character == '+' || character == '.' || character == '-');
+            }
+            bool authority = location.compare(scheme_end + 1, 2, "//") == 0;
+            if(!has_scheme){
+                std::error_code error_code;
+                std::string path = std::filesystem::absolute(location, error_code).lexically_normal().generic_string();
+                location = "file://" + std::string(path.rfind('/', 0) == 0 ? "" : "/") + path;
+                protocol_output = "file";
+            }
+            else if(!authority || (scheme != "file" && scheme != "http" && scheme != "https" && scheme != "huggingface")){
+                failure_output = "unsupported scheme " + scheme + ":";
+                return false;
+            }
+            else if(scheme == "huggingface"){
+                protocol_output = "huggingface";
+                std::vector<std::string> segments(1);
+                for(char character: location.substr(scheme_end + 3)){
+                    if(character == '/'){
+                        segments.emplace_back();
+                    }
+                    else{
+                        segments.back() += character;
+                    }
+                }
+                std::size_t repository_length = segments[0] == "datasets" || segments[0] == "spaces" ? 3 : 2;
+                bool valid = segments.size() > repository_length;
+                for(std::size_t segment_i = 0; valid && segment_i < repository_length; segment_i++){
+                    valid = !segments[segment_i].empty();
+                }
+                if(!valid){
+                    failure_output = "expected huggingface://[datasets/|spaces/]<owner>/<repository>[@<revision>]/<path>";
+                    return false;
+                }
+                std::string& name = segments[repository_length - 1];
+                std::string revision = "main";
+                std::size_t at = name.find('@');
+                if(at != std::string::npos){
+                    if(at + 1 < name.size()){
+                        revision = name.substr(at + 1);
+                    }
+                    name.erase(at);
+                }
+                location = config.huggingface_endpoint;
+                while(!location.empty() && location.back() == '/'){
+                    location.pop_back();
+                }
+                for(std::size_t segment_i = 0; segment_i < segments.size(); segment_i++){
+                    location += "/" + segments[segment_i] + (segment_i + 1 == repository_length ? "/resolve/" + revision : std::string());
+                }
+            }
+            else{
+                protocol_output = scheme == "file" ? "file" : "http";
+            }
+            if(location.find("{sha256}") != std::string::npos && sha256.empty()){
+                failure_output = "needs the sha256, which the cached index does not list";
+                return false;
+            }
+            replace_all(location, "{sha1}", sha1);
+            replace_all(location, "{sha256}", sha256);
+            if(location.find_first_of("{}") != std::string::npos){
+                failure_output = "unsupported placeholder";
+                return false;
+            }
+            url_output = location;
+            return true;
+        }
+        inline bool try_configured_shard(const Config& config, Session& session, const std::string& shard, const std::string& sha1, const std::filesystem::path& target, std::vector<std::uint8_t>* bytes_output, std::vector<std::string>& report){
+            const Entry* entry = find_entry(session, sha1);
+            std::string sha256 = entry == nullptr ? std::string() : entry->sha256;
+            std::string description = entry == nullptr ? std::string() : entry->description;
+            std::string protocol, url, failure;
+            if(!configured_shard_location(config, shard, sha1, sha256, protocol, url, failure)){
+                report.push_back(shard + ": " + failure);
+                return false;
+            }
+            return try_location(config, session, protocol, url, true, sha1, sha256, description, target, bytes_output, report);
         }
         inline void load_cached_index(const Config& config, Session& session){
             session.cached_index_loaded = true;
@@ -1284,7 +1459,7 @@ namespace conta{
         inline bool fetch_text(const Config& config, const std::string& url, const std::string& name, std::string& text_output, std::string& failure_output){
             std::filesystem::path temporary = std::filesystem::path(config.cache) / (name + ".partial." + unique_suffix());
             std::error_code error_code;
-            bool fetched = run_curl(url, temporary, true, failure_output);
+            bool fetched = transfer(url, temporary, "", "", failure_output);
             if(fetched && !read_file(temporary, text_output)){
                 failure_output = "the downloaded file is unreadable";
                 fetched = false;
@@ -1348,7 +1523,7 @@ namespace conta{
                 }
             }
             session.indexes.push_back(std::move(index));
-            return try_index(session, session.indexes.back(), sha1, target, bytes_output, report);
+            return try_index(config, session, session.indexes.back(), sha1, target, bytes_output, report);
         }
         inline std::string failure_message(const Session& session, const std::string& sha1, const std::vector<std::string>& report){
             std::string message = "conta: cannot resolve " + sha1;
@@ -1417,6 +1592,33 @@ namespace conta{
             }
             return Lookup::MISSING;
         }
+        inline std::string environment_variable(const char* name){
+            const char* value = std::getenv(name);
+            return value == nullptr ? std::string() : std::string(value);
+        }
+        inline std::string trimmed(const std::string& text){
+            std::size_t begin = text.find_first_not_of(" \t\r\n");
+            return begin == std::string::npos ? std::string() : text.substr(begin, text.find_last_not_of(" \t\r\n") + 1 - begin);
+        }
+        inline std::string huggingface_token(){ // the lookup order of huggingface_hub, so its login works unchanged
+            std::string token = trimmed(environment_variable("HF_TOKEN"));
+            if(!token.empty()){
+                return token;
+            }
+            std::string home = environment_variable("HF_HOME");
+            if(home.empty()){
+                std::string cache = environment_variable("XDG_CACHE_HOME");
+#if defined(_WIN32)
+                std::string user_home = environment_variable("USERPROFILE");
+#else
+                std::string user_home = environment_variable("HOME");
+#endif
+                home = ((cache.empty() ? std::filesystem::path(user_home) / ".cache" : std::filesystem::path(cache)) / "huggingface").string();
+            }
+            std::string path = environment_variable("HF_TOKEN_PATH");
+            std::string content;
+            return read_file(path.empty() ? std::filesystem::path(home) / "token" : std::filesystem::path(path), content) ? trimmed(content) : std::string();
+        }
         inline bool resolve_one(const Config& config, Session& session, const std::string& reference, std::string& path_output, std::string& error_output, std::vector<std::uint8_t>* bytes_output = nullptr){
             std::string sha1;
             if(!normalize_reference(reference, sha1, error_output)){
@@ -1458,8 +1660,14 @@ namespace conta{
             if(!session.cached_index_loaded){
                 load_cached_index(config, session);
             }
+            for(const std::string& shard: config.shards){
+                if(try_configured_shard(config, session, shard, sha1, target, bytes_output, report)){
+                    path_output = target.string();
+                    return true;
+                }
+            }
             for(const Index& index: session.indexes){
-                if(try_index(session, index, sha1, target, bytes_output, report)){
+                if(try_index(config, session, index, sha1, target, bytes_output, report)){
                     path_output = target.string();
                     return true;
                 }
@@ -1529,6 +1737,15 @@ namespace conta{
                 }
             }
         }
+        std::istringstream shards(detail::environment_variable("CONTA_SHARDS"));
+        for(std::string shard; shards >> shard;){
+            config.shards.push_back(shard);
+        }
+        std::string huggingface_endpoint = detail::environment_variable("HF_ENDPOINT");
+        if(!huggingface_endpoint.empty()){
+            config.huggingface_endpoint = huggingface_endpoint;
+        }
+        config.huggingface_token = detail::huggingface_token();
         const char* cache = std::getenv("CONTA_CACHE");
         if(cache != nullptr && cache[0] != '\0'){
             config.cache = cache;

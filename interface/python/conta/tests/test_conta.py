@@ -313,7 +313,7 @@ def index_text(shards, entries):
 
 
 def local_shard(store):
-    return f'"local": {{"type": "http", "url": "{file_url(store)}/{{sha1}}"}}'
+    return f'"local": {{"type": "file", "url": "{file_url(store)}/{{sha1}}"}}'
 
 
 def publish(site, index, listed_sha256=None, location="generated/index.json"):
@@ -354,7 +354,7 @@ def test_index_json_tolerance():
             ']}')
     index = conta._parse_index(text.encode(), {ABC_SHA1, EMPTY_SHA1}, "test")
     assert index.entry_count == 3
-    assert index.shard_urls == {"a": "https://a.example/{sha1}"}
+    assert index.shard_table == {"a": conta._ShardSource("future-type", "https://a.example/{sha1}"), "no-url": conta._ShardSource("torrent", "")}
     assert index.entries[ABC_SHA1].sha256 == ABC_SHA256
     assert index.entries[ABC_SHA1].shards == [conta._Shard("unknown", []), conta._Shard("a", ["gz", "future"])]
     assert index.entries[ABC_SHA1].description == "café \U0001F600"
@@ -431,10 +431,10 @@ def test_older_index_does_not_replace_cache(tmp_path):
 
 
 def test_unsafe_locations_are_skipped(tmp_path):
-    shards = ('"unc": {"url": "file:////server/share/{sha1}"},\n'
-              '"percent": {"url": "https://example.invalid/%HOME%/{sha1}"},\n'
-              '"placeholder": {"url": "https://example.invalid/{sha1}/{size}"},\n'
-              '"quote": {"url": "https://example.invalid/\'{sha1}"}')
+    shards = ('"unc": {"type": "file", "url": "file:////server/share/{sha1}"},\n'
+              '"percent": {"type": "http", "url": "https://example.invalid/%HOME%/{sha1}"},\n'
+              '"placeholder": {"type": "http", "url": "https://example.invalid/{sha1}/{size}"},\n'
+              '"quote": {"type": "http", "url": "https://example.invalid/\'{sha1}"}')
     index = index_text(shards, entry(ABC_SHA1, ABC_SHA256, '{"id": "unc"}, {"id": "percent"}, {"id": "placeholder"}, {"id": "quote"}'))
     with pytest.raises(conta.ContaError) as error:
         conta.resolve(ABC_SHA1, index_config(tmp_path, [publish(tmp_path / "site", index)]))
@@ -664,11 +664,11 @@ def test_interrupted_gzip_download_leaves_no_partial(tmp_path, monkeypatch):
     settings = gzip_store(tmp_path)
     stream = conta._stream
 
-    def interrupted(url, output, digests=()):
+    def interrupted(url, output, digests=(), *options):
         if url.endswith(".gz"):
             output.write(b"partial")
             raise OSError("interrupted")
-        return stream(url, output, digests)
+        return stream(url, output, digests, *options)
 
     monkeypatch.setattr(conta, "_stream", interrupted)
     with pytest.raises(conta.ContaError, match="interrupted"):
@@ -698,11 +698,11 @@ def test_concurrent_downloads_fetch_once(tmp_path, monkeypatch):
     settings = config(tmp_path, store=store)
     stream, fetched = conta._stream, []
 
-    def slow(url, output, digests=()):
+    def slow(url, output, digests=(), *options):
         if url.endswith(ABC_SHA1):
             fetched.append(url)
             time.sleep(0.5)
-        return stream(url, output, digests)
+        return stream(url, output, digests, *options)
 
     monkeypatch.setattr(conta, "_stream", slow)
     monkeypatch.setattr(conta, "_LOCK_POLL_SECONDS", 0.05)
@@ -774,16 +774,16 @@ def test_heartbeat_keeps_lock_and_release_spares_replaced_lock(tmp_path, monkeyp
 
 @pytest.mark.parametrize("suffix", ["?token=value", "?token=value#part", "#part"])
 def test_gzip_url_suffix_precedes_query_and_raw_fallback_stays_in_shard(tmp_path, monkeypatch, suffix):
-    shards = '"first": {"url": "https://first.example/{sha1}' + suffix + '"}, "second": {"url": "https://second.example/{sha1}"}'
+    shards = '"first": {"type": "http", "url": "https://first.example/{sha1}' + suffix + '"}, "second": {"type": "http", "url": "https://second.example/{sha1}"}'
     locations = '{"id": "first", "size": {"raw": 3, "unknown": 1, "gz": 23}}, {"id": "second", "size": {"raw": 3, "gz": 23}}'
     index = index_text(shards, entry(ABC_SHA1, ABC_SHA256, locations))
     settings = index_config(tmp_path, [publish(tmp_path / "site", index)])
     stream = conta._stream
     attempts = []
 
-    def local_stream(url, output, digests=()):
+    def local_stream(url, output, digests=(), *options):
         if not url.startswith("https:"):
-            return stream(url, output, digests)
+            return stream(url, output, digests, *options)
         attempts.append(url)
         if "first.example" in url:
             raise OSError("unavailable")
@@ -879,4 +879,200 @@ def test_gzip_cache_interop_python_to_cpp(tmp_path):
     assert (cache / ABC_SHA1).read_bytes() == b"abc"
     assert gzip.decompress((cache / f"{ABC_SHA1}.gz").read_bytes()) == b"abc"
     assert "downloading" not in result.stderr
+    assert not list(cache.glob("*.partial.*"))
+
+
+def shard_config(tmp_path, shards, **settings):
+    return conta.Config(cache=str(tmp_path / "cache"), entry_points=[], shards=shards, **settings)
+
+
+@pytest.mark.parametrize("form", ["path", "relative", "file", "template"])
+def test_configured_shard_forms_copy_into_cache(tmp_path, monkeypatch, form):
+    store = tmp_path / "store"
+    write_store_blob(store, ABC_SHA1, b"abc")
+    monkeypatch.chdir(tmp_path)
+    shard = {"path": str(store), "relative": "store/", "file": store.as_uri(), "template": store.as_uri() + "/{sha1}"}[form]
+    path = conta.resolve(ABC_SHA1, shard_config(tmp_path, [shard]))
+    assert path == tmp_path / "cache" / ABC_SHA1 and path.read_bytes() == b"abc"
+    assert not list((tmp_path / "cache").glob("*.partial.*")) and not list((tmp_path / "cache").glob("*.lock"))
+
+
+@pytest.mark.parametrize("api", [conta.load, conta.resolve])
+def test_configured_shard_prefers_gzip_and_keeps_requested_representation(tmp_path, api):
+    store, cache = tmp_path / "store", tmp_path / "cache"
+    write_store_blob(store, ABC_SHA1, b"abc")
+    write_store_blob(store, ABC_SHA1 + ".gz", gzip.compress(b"abc", mtime=0))
+    result = api(ABC_SHA1, shard_config(tmp_path, [str(store)]))
+    if api is conta.load:
+        assert result == b"abc" and (cache / f"{ABC_SHA1}.gz").exists() and not (cache / ABC_SHA1).exists()
+    else:
+        assert result.read_bytes() == b"abc" and not (cache / f"{ABC_SHA1}.gz").exists()
+
+
+def test_configured_shards_fall_through_in_order_to_index(tmp_path):
+    bad, good = tmp_path / "bad", tmp_path / "good"
+    write_store_blob(bad, ABC_SHA1, b"not abc")
+    write_store_blob(good, ABC_SHA1, b"abc")
+    assert conta.resolve(ABC_SHA1, shard_config(tmp_path, [str(tmp_path / "missing"), str(bad), str(good)])).read_bytes() == b"abc"
+    store = tmp_path / "store"
+    write_store_blob(store, HELLO_SHA1, b"hello")
+    settings = index_config(tmp_path, [publish(tmp_path / "site", index_text(local_shard(store), entry(HELLO_SHA1, HELLO_SHA256)))])
+    settings.shards = [str(bad)]
+    assert conta.resolve(HELLO_SHA1, settings).read_bytes() == b"hello"
+
+
+def test_configured_shard_failures_are_reported(tmp_path):
+    shards = [str(tmp_path / "missing"), "ftp://example.invalid/data", "https://example.invalid/{sha256}", "huggingface://datasets/owner", "https://example.invalid/{size}/{sha1}"]
+    with pytest.raises(conta.ContaError) as failure:
+        conta.resolve(ABC_SHA1, shard_config(tmp_path, shards))
+    message = str(failure.value)
+    for expected in [f"{ABC_SHA1}.gz: file not found", f"{ABC_SHA1}: file not found", "ftp://example.invalid/data: unsupported scheme ftp:", "needs the sha256", "expected huggingface://", "unsupported placeholder"]:
+        assert expected in message
+
+
+def test_configured_shard_sha256_template_uses_cached_index(tmp_path):
+    store, cache = tmp_path / "store", tmp_path / "cache"
+    write_store_blob(store, ABC_SHA256, b"abc")
+    write_store_blob(cache, conta.CACHED_INDEX_NAME, index_text(local_shard(tmp_path / "elsewhere"), entry(ABC_SHA1, ABC_SHA256)).encode())
+    assert conta.resolve(ABC_SHA1, shard_config(tmp_path, [store.as_uri() + "/{sha256}"])).read_bytes() == b"abc"
+
+
+HUGGINGFACE_LOCATIONS = [
+    ("huggingface://datasets/conta-shards/procthor/data", "datasets/conta-shards/procthor/resolve/main/data/" + ABC_SHA1),
+    ("huggingface://datasets/conta-shards/procthor@v2/data/{sha1}.bin", "datasets/conta-shards/procthor/resolve/v2/data/" + ABC_SHA1 + ".bin"),
+    ("huggingface://spaces/owner/space/", "spaces/owner/space/resolve/main/" + ABC_SHA1),
+    ("huggingface://owner/model@/weights", "owner/model/resolve/main/weights/" + ABC_SHA1),
+]
+
+
+@pytest.mark.parametrize("shard,path", HUGGINGFACE_LOCATIONS)
+def test_huggingface_locations(shard, path):
+    assert conta._configured_shard_location(conta.Config(huggingface_endpoint="https://hub.example/"), shard, ABC_SHA1, "") == ("huggingface", "https://hub.example/" + path, None)
+
+
+def test_huggingface_token_only_for_its_protocol_and_endpoint():
+    settings = conta.Config(huggingface_endpoint="https://hub.example", huggingface_token="secret")
+    assert conta._authorization(settings, "huggingface", "https://hub.example/datasets/owner/repository/resolve/main/data") == "Bearer secret"
+    assert conta._authorization(settings, "http", "https://hub.example/datasets/owner/repository/resolve/main/data") == ""
+    for url in ["https://hub.example.evil/data", "https://hub.example@evil/data", "http://hub.example/data", "https://other.example/data"]:
+        assert conta._authorization(settings, "huggingface", url) == ""
+    assert conta._authorization(conta.Config(), "huggingface", "https://huggingface.co/data") == ""
+    assert "secret" not in repr(settings)
+
+
+def test_index_shards_need_a_known_type_matching_their_url(tmp_path):
+    store = tmp_path / "store"
+    write_store_blob(store, ABC_SHA1, b"abc")
+    url = file_url(store) + "/{sha1}"
+    shards = (f'"future": {{"type": "lfs", "url": "{url}"}},\n"untyped": {{"url": "{url}"}},\n"mismatch": {{"type": "http", "url": "{url}"}},\n'
+              f'"no-url": {{"type": "torrent", "magnet": "magnet:?xt=urn:btih:0"}},\n"local": {{"type": "file", "url": "{url}"}}')
+    skipped = '{"id": "future"}, {"id": "untyped"}, {"id": "mismatch"}, {"id": "no-url"}'
+    index = index_text(shards, entry(ABC_SHA1, ABC_SHA256, skipped + ', {"id": "local"}') + ",\n" + entry(EMPTY_SHA1, EMPTY_SHA256, skipped))
+    settings = index_config(tmp_path, [publish(tmp_path / "site", index)])
+    assert conta.resolve(ABC_SHA1, settings).read_bytes() == b"abc"
+    with pytest.raises(conta.ContaError) as failure:
+        conta.resolve(EMPTY_SHA1, settings)
+    for expected in ["skipped shard future, unsupported type lfs", "skipped shard untyped, unsupported type (none)", f"skipped shard mismatch, unsupported url {url} for type http", "skipped shard no-url, unsupported type torrent"]:
+        assert expected in str(failure.value)
+
+
+def test_configured_shard_schemes():
+    settings = conta.Config()
+    assert conta._configured_shard_location(settings, "magnet:?xt=urn:btih:0", ABC_SHA1, "") == (None, None, "unsupported scheme magnet:")
+    assert conta._configured_shard_location(settings, "https:example.invalid", ABC_SHA1, "") == (None, None, "unsupported scheme https:")
+    assert conta._configured_shard_location(settings, "C:\\data", ABC_SHA1, "")[0] == "file"
+    assert conta._configured_shard_location(settings, "https://host/data", ABC_SHA1, "") == ("http", f"https://host/data/{ABC_SHA1}", None)
+    assert conta._configured_shard_location(settings, "file:///data/", ABC_SHA1, "") == ("file", f"file:///data/{ABC_SHA1}", None)
+
+
+def test_shards_and_huggingface_environment(tmp_path, monkeypatch):
+    for variable in ("HF_TOKEN", "HF_TOKEN_PATH", "HF_HOME", "HF_ENDPOINT", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("CONTA_SHARDS", " /a\tfile:///b\n https://c/{sha1} ")
+    settings = conta.config_from_environment()
+    assert settings.shards == ["/a", "file:///b", "https://c/{sha1}"]
+    assert (settings.huggingface_endpoint, settings.huggingface_token) == ("https://huggingface.co", "")
+    write_store_blob(tmp_path / ".cache" / "huggingface", "token", b"from-home\n")
+    assert conta.config_from_environment().huggingface_token == "from-home"
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    write_store_blob(tmp_path / "hf", "token", b"from-hf-home")
+    assert conta.config_from_environment().huggingface_token == "from-hf-home"
+    monkeypatch.setenv("HF_TOKEN_PATH", str(tmp_path / "explicit"))
+    write_store_blob(tmp_path, "explicit", b" from-path ")
+    assert conta.config_from_environment().huggingface_token == "from-path"
+    monkeypatch.setenv("HF_TOKEN", "from-variable")
+    monkeypatch.setenv("HF_ENDPOINT", "https://mirror.example/")
+    settings = conta.config_from_environment()
+    assert (settings.huggingface_endpoint, settings.huggingface_token) == ("https://mirror.example", "from-variable")
+
+
+@pytest.fixture
+def huggingface_host():
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization")))
+            if self.path.endswith(".gz") or self.path.startswith("/plain/"):
+                self.send_error(404)
+            elif self.path.startswith("/datasets/"):
+                self.send_response(307)
+                self.send_header("Location", "/moved/" + self.path.rsplit("/", 1)[1])
+                self.end_headers()
+            elif self.path.startswith("/moved/"):
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{self.server.server_port}/blob")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "3")
+                self.end_headers()
+                self.wfile.write(b"abc")
+
+        def log_message(self, *arguments):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", requests
+    server.shutdown()
+
+
+HUGGINGFACE_REQUESTS = [
+    (f"/datasets/owner/repository/resolve/main/data/{ABC_SHA1}", "Bearer secret"),
+    (f"/moved/{ABC_SHA1}", "Bearer secret"),
+    ("/blob", None),
+]
+
+
+def test_huggingface_token_follows_same_host_redirects_only(tmp_path, huggingface_host):
+    endpoint, requests = huggingface_host
+    settings = shard_config(tmp_path, ["huggingface://datasets/owner/repository/data"], huggingface_endpoint=endpoint, huggingface_token="secret")
+    assert conta.resolve(ABC_SHA1, settings).read_bytes() == b"abc"
+    assert requests == [(f"/datasets/owner/repository/resolve/main/data/{ABC_SHA1}.gz", "Bearer secret")] + HUGGINGFACE_REQUESTS
+
+
+def test_huggingface_token_only_for_huggingface_shards(tmp_path, huggingface_host):
+    endpoint, requests = huggingface_host
+    shards = f'"plain": {{"type": "http", "url": "{endpoint}/plain/{{sha1}}"}}, "hub": {{"type": "huggingface", "url": "{endpoint}/datasets/owner/repository/resolve/main/data/{{sha1}}"}}'
+    settings = index_config(tmp_path, [publish(tmp_path / "site", index_text(shards, entry(ABC_SHA1, ABC_SHA256, '{"id": "plain"}, {"id": "hub"}')))])
+    settings.shards, settings.huggingface_endpoint, settings.huggingface_token = [f"{endpoint}/plain/configured"], endpoint, "secret"
+    assert conta.resolve(ABC_SHA1, settings).read_bytes() == b"abc"
+    assert requests == [(f"/plain/configured/{ABC_SHA1}.gz", None), (f"/plain/configured/{ABC_SHA1}", None), (f"/plain/{ABC_SHA1}", None)] + HUGGINGFACE_REQUESTS
+
+
+def test_cpp_huggingface_token_follows_same_host_redirects_only(tmp_path, huggingface_host):
+    cli = conta_cli()
+    endpoint, requests = huggingface_host
+    cache = tmp_path / "cache"
+    environment = cli_environment(cache)
+    environment.update(CONTA_SHARDS=f"{endpoint}/plain huggingface://datasets/owner/repository/data", HF_ENDPOINT=endpoint, HF_TOKEN="secret")
+    result = subprocess.run([str(cli), ABC_SHA1], capture_output=True, text=True, env=environment)
+    assert result.returncode == 0, result.stderr
+    assert (cache / ABC_SHA1).read_bytes() == b"abc"
+    assert [request for request in requests if not request[0].endswith(".gz")] == [(f"/plain/{ABC_SHA1}", None)] + HUGGINGFACE_REQUESTS
+    assert all(authorization == ("Bearer secret" if path.startswith("/datasets/") else None) for path, authorization in requests if path.endswith(".gz"))
+    assert "secret" not in result.stderr
     assert not list(cache.glob("*.partial.*"))

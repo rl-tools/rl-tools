@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -46,7 +47,7 @@ namespace{
         return "{\n\"shards\": {\n" + shards + "\n},\n\"entries\": [\n" + entries + "\n]\n}\n";
     }
     std::string local_shard(const std::filesystem::path& store){
-        return "\"local\": {\"type\": \"http\", \"url\": \"" + file_url(store) + "/{sha1}\"}";
+        return "\"local\": {\"type\": \"file\", \"url\": \"" + file_url(store) + "/{sha1}\"}";
     }
     std::string publish(const std::filesystem::path& site, const std::string& index, const std::string& listed_sha256 = "", const std::string& location = "generated/index.json"){
         write_file(site / "version" / "1" / "generated" / "index.json", index);
@@ -66,6 +67,39 @@ namespace{
     std::string gzip_entry(const std::string& sha256 = ABC_SHA256){
         return entry(ABC_SHA1, sha256, R"({"id": "local", "size": {"raw": 3, "future": 1, "gz": 23}})");
     }
+    class ScopedEnvironment{
+        struct Saved{
+            std::string name;
+            std::string value;
+            bool defined;
+        };
+        std::vector<Saved> saved;
+        static void assign(const std::string& name, const std::string& value){
+#if defined(_WIN32)
+            _putenv_s(name.c_str(), value.c_str());
+#else
+            if(value.empty()){
+                unsetenv(name.c_str());
+            }
+            else{
+                setenv(name.c_str(), value.c_str(), 1);
+            }
+#endif
+        }
+    public:
+        void set(const std::string& name, const std::string& value){
+            if(std::none_of(saved.begin(), saved.end(), [&](const Saved& entry){ return entry.name == name; })){
+                const char* previous = std::getenv(name.c_str());
+                saved.push_back({name, previous != nullptr ? previous : "", previous != nullptr});
+            }
+            assign(name, value);
+        }
+        ~ScopedEnvironment(){
+            for(const Saved& entry: saved){
+                assign(entry.name, entry.defined ? entry.value : std::string());
+            }
+        }
+    };
     void expect_no_leftovers(const std::filesystem::path& directory){
         for(const auto& item: std::filesystem::directory_iterator(directory)){
             EXPECT_EQ(item.path().filename().string().find(".partial."), std::string::npos) << item.path();
@@ -248,8 +282,11 @@ TEST(UTILS_CONTA, INDEX_JSON_TOLERANCE){
     conta::detail::Index index;
     ASSERT_TRUE(conta::detail::parse_index(text, {ABC_SHA1, EMPTY_SHA1}, index));
     ASSERT_EQ(index.entry_count, 3u);
-    ASSERT_EQ(index.shard_urls.size(), 1u);
-    ASSERT_EQ(index.shard_urls.at("a"), "https://a.example/{sha1}");
+    ASSERT_EQ(index.shard_table.size(), 2u);
+    ASSERT_EQ(index.shard_table.at("a").type, "future-type");
+    ASSERT_EQ(index.shard_table.at("a").url, "https://a.example/{sha1}");
+    ASSERT_EQ(index.shard_table.at("no-url").type, "torrent");
+    ASSERT_TRUE(index.shard_table.at("no-url").url.empty());
     const conta::detail::Entry& abc = index.entries.at(ABC_SHA1);
     ASSERT_EQ(abc.sha256, ABC_SHA256);
     ASSERT_EQ(abc.shards.size(), 2u);
@@ -357,10 +394,10 @@ TEST(UTILS_CONTA, OLDER_INDEX_DOES_NOT_REPLACE_CACHE){
 
 TEST(UTILS_CONTA, UNSAFE_LOCATIONS_ARE_SKIPPED){
     std::filesystem::path scratch = scratch_directory();
-    std::string shards = R"("unc": {"url": "file:////server/share/{sha1}"},
-"percent": {"url": "https://example.invalid/%HOME%/{sha1}"},
-"placeholder": {"url": "https://example.invalid/{sha1}/{size}"},
-"quote": {"url": "https://example.invalid/'{sha1}"})";
+    std::string shards = R"("unc": {"type": "file", "url": "file:////server/share/{sha1}"},
+"percent": {"type": "http", "url": "https://example.invalid/%HOME%/{sha1}"},
+"placeholder": {"type": "http", "url": "https://example.invalid/{sha1}/{size}"},
+"quote": {"type": "http", "url": "https://example.invalid/'{sha1}"})";
     std::string index = index_text(shards, entry(ABC_SHA1, ABC_SHA256, R"({"id": "unc"}, {"id": "percent"}, {"id": "placeholder"}, {"id": "quote"})"));
     conta::Config config = index_config(scratch, {publish(scratch / "site", index)});
     std::string path, error;
@@ -395,40 +432,20 @@ TEST(UTILS_CONTA, BATCH_THROUGH_INDEX){
 
 TEST(UTILS_CONTA, DEFAULT_CACHE_DIRECTORY){
     std::filesystem::path scratch = scratch_directory();
-    const char* names[] = {"CONTA_CACHE", "XDG_CACHE_HOME", "HOME", "LOCALAPPDATA"};
-    std::vector<std::pair<std::string, bool>> saved;
-    for(const char* name: names){
-        const char* value = std::getenv(name);
-        saved.emplace_back(value != nullptr ? value : "", value != nullptr);
-    }
-    auto set = [](const char* name, const std::string& value){
-#if defined(_WIN32)
-        _putenv_s(name, value.c_str());
-#else
-        if(value.empty()){
-            unsetenv(name);
-        }
-        else{
-            setenv(name, value.c_str(), 1);
-        }
-#endif
-    };
-    set("CONTA_CACHE", "");
-    set("XDG_CACHE_HOME", (scratch / "xdg").string());
-    set("HOME", scratch.string());
-    set("LOCALAPPDATA", (scratch / "local").string());
+    ScopedEnvironment environment;
+    environment.set("CONTA_CACHE", "");
+    environment.set("XDG_CACHE_HOME", (scratch / "xdg").string());
+    environment.set("HOME", scratch.string());
+    environment.set("LOCALAPPDATA", (scratch / "local").string());
 #if defined(_WIN32)
     EXPECT_EQ(conta::config_from_environment().cache, (scratch / "local" / "conta").string());
 #else
     EXPECT_EQ(conta::config_from_environment().cache, (scratch / "xdg" / "conta").string());
-    set("XDG_CACHE_HOME", "");
+    environment.set("XDG_CACHE_HOME", "");
     EXPECT_EQ(conta::config_from_environment().cache, (scratch / ".cache" / "conta").string());
 #endif
-    set("CONTA_CACHE", (scratch / "explicit").string());
+    environment.set("CONTA_CACHE", (scratch / "explicit").string());
     EXPECT_EQ(conta::config_from_environment().cache, (scratch / "explicit").string());
-    for(std::size_t name_i = 0; name_i < saved.size(); name_i++){
-        set(names[name_i], saved[name_i].second ? saved[name_i].first : std::string());
-    }
 }
 
 TEST(UTILS_CONTA, LOAD_PLAIN_CACHE){
@@ -813,6 +830,169 @@ TEST(UTILS_CONTA, LOCK_HEARTBEAT_AND_RELEASE){
         write_file(lock_path, "replaced");
     }
     ASSERT_EQ(read_text(lock_path), "replaced");
+}
+
+TEST(UTILS_CONTA, CONFIGURED_SHARD_FORMS){
+    std::filesystem::path scratch = scratch_directory();
+    write_file(scratch / "store" / ABC_SHA1, "abc");
+    std::filesystem::path previous = std::filesystem::current_path();
+    std::filesystem::current_path(scratch);
+    for(const std::string& shard: {(scratch / "store").string(), std::string("store/"), file_url(scratch / "store"), file_url(scratch / "store") + "/{sha1}"}){
+        std::filesystem::remove_all(scratch / "cache");
+        conta::Config config = index_config(scratch, {});
+        config.shards = {shard};
+        std::string path, error;
+        EXPECT_TRUE(conta::resolve(config, ABC_SHA1, path, error)) << shard << ": " << error;
+        EXPECT_EQ(path, (scratch / "cache" / ABC_SHA1).string()) << shard;
+        EXPECT_EQ(read_text(scratch / "cache" / ABC_SHA1), "abc") << shard;
+        expect_no_leftovers(scratch / "cache");
+    }
+    std::filesystem::current_path(previous);
+}
+
+#if defined(RL_TOOLS_ENABLE_ZLIB) || defined(CONTA_ENABLE_ZLIB)
+TEST(UTILS_CONTA, CONFIGURED_SHARD_PREFERS_GZIP_AND_KEEPS_REQUESTED_REPRESENTATION){
+    std::filesystem::path scratch = scratch_directory();
+    write_file(scratch / "store" / ABC_SHA1, "abc");
+    write_file(scratch / "store" / (std::string(ABC_SHA1) + ".gz"), gzip_abc());
+    conta::Config config = index_config(scratch, {});
+    config.shards = {(scratch / "store").string()};
+    std::vector<std::uint8_t> bytes;
+    std::string path, error;
+    ASSERT_TRUE(conta::load(config, ABC_SHA1, bytes, error)) << error;
+    ASSERT_EQ(std::string(bytes.begin(), bytes.end()), "abc");
+    ASSERT_TRUE(std::filesystem::exists(scratch / "cache" / (std::string(ABC_SHA1) + ".gz")));
+    ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / ABC_SHA1));
+    std::filesystem::remove_all(scratch / "cache");
+    ASSERT_TRUE(conta::resolve(config, ABC_SHA1, path, error)) << error;
+    ASSERT_EQ(read_text(path), "abc");
+    ASSERT_FALSE(std::filesystem::exists(scratch / "cache" / (std::string(ABC_SHA1) + ".gz")));
+}
+#endif
+
+TEST(UTILS_CONTA, CONFIGURED_SHARDS_FALL_THROUGH_AND_REPORT){
+    std::filesystem::path scratch = scratch_directory();
+    write_file(scratch / "bad" / ABC_SHA1, "not abc");
+    write_file(scratch / "good" / ABC_SHA1, "abc");
+    conta::Config config = index_config(scratch, {});
+    config.shards = {(scratch / "missing").string(), (scratch / "bad").string(), (scratch / "good").string()};
+    std::string path, error;
+    ASSERT_TRUE(conta::resolve(config, ABC_SHA1, path, error)) << error;
+    ASSERT_EQ(read_text(path), "abc");
+    write_file(scratch / "store" / HELLO_SHA1, "hello");
+    config.entry_points = {publish(scratch / "site", index_text(local_shard(scratch / "store"), entry(HELLO_SHA1, HELLO_SHA256)))};
+    config.shards = {(scratch / "bad").string()};
+    ASSERT_TRUE(conta::resolve(config, HELLO_SHA1, path, error)) << error;
+    ASSERT_EQ(read_text(path), "hello");
+    config.entry_points = {};
+    config.shards = {(scratch / "missing").string(), "ftp://example.invalid/data", "https://example.invalid/{sha256}", "huggingface://datasets/owner", "https://example.invalid/{size}/{sha1}"};
+    ASSERT_FALSE(conta::resolve(config, EMPTY_SHA1, path, error));
+    for(const std::string& expected: {std::string(EMPTY_SHA1) + ": file not found", std::string("ftp://example.invalid/data: unsupported scheme ftp:"), std::string("needs the sha256"), std::string("expected huggingface://"), std::string("unsupported placeholder")}){
+        EXPECT_NE(error.find(expected), std::string::npos) << expected << "\n" << error;
+    }
+}
+
+TEST(UTILS_CONTA, CONFIGURED_SHARD_SHA256_TEMPLATE_USES_CACHED_INDEX){
+    std::filesystem::path scratch = scratch_directory();
+    write_file(scratch / "store" / ABC_SHA256, "abc");
+    write_file(scratch / "cache" / conta::CACHED_INDEX_NAME, index_text(local_shard(scratch / "elsewhere"), entry(ABC_SHA1, ABC_SHA256)));
+    conta::Config config = index_config(scratch, {});
+    config.shards = {file_url(scratch / "store") + "/{sha256}"};
+    std::string path, error;
+    ASSERT_TRUE(conta::resolve(config, ABC_SHA1, path, error)) << error;
+    ASSERT_EQ(read_text(path), "abc");
+}
+
+TEST(UTILS_CONTA, HUGGINGFACE_LOCATIONS){
+    conta::Config config;
+    config.huggingface_endpoint = "https://hub.example/";
+    std::vector<std::pair<std::string, std::string>> cases = {
+        {"huggingface://datasets/conta-shards/procthor/data", std::string("datasets/conta-shards/procthor/resolve/main/data/") + ABC_SHA1},
+        {"huggingface://datasets/conta-shards/procthor@v2/data/{sha1}.bin", std::string("datasets/conta-shards/procthor/resolve/v2/data/") + ABC_SHA1 + ".bin"},
+        {"huggingface://spaces/owner/space/", std::string("spaces/owner/space/resolve/main/") + ABC_SHA1},
+        {"huggingface://owner/model@/weights", std::string("owner/model/resolve/main/weights/") + ABC_SHA1},
+    };
+    for(const auto& [shard, path]: cases){
+        std::string protocol, url, failure;
+        EXPECT_TRUE(conta::detail::configured_shard_location(config, shard, ABC_SHA1, "", protocol, url, failure)) << shard << ": " << failure;
+        EXPECT_EQ(protocol, "huggingface");
+        EXPECT_EQ(url, "https://hub.example/" + path);
+    }
+}
+
+TEST(UTILS_CONTA, HUGGINGFACE_TOKEN_ONLY_FOR_ITS_PROTOCOL_AND_ENDPOINT){
+    conta::Config config;
+    config.huggingface_endpoint = "https://hub.example";
+    config.huggingface_token = "secret";
+    EXPECT_EQ(conta::detail::authorization(config, "huggingface", "https://hub.example/datasets/owner/repository/resolve/main/data"), "Bearer secret");
+    EXPECT_EQ(conta::detail::authorization(config, "http", "https://hub.example/datasets/owner/repository/resolve/main/data"), "");
+    for(const char* url: {"https://hub.example.evil/data", "https://hub.example@evil/data", "http://hub.example/data", "https://other.example/data"}){
+        EXPECT_EQ(conta::detail::authorization(config, "huggingface", url), "") << url;
+    }
+    EXPECT_EQ(conta::detail::authorization(conta::Config{}, "huggingface", "https://huggingface.co/data"), "");
+}
+
+TEST(UTILS_CONTA, INDEX_SHARDS_NEED_A_KNOWN_TYPE_MATCHING_THEIR_URL){
+    std::filesystem::path scratch = scratch_directory();
+    write_file(scratch / "store" / ABC_SHA1, "abc");
+    std::string url = file_url(scratch / "store") + "/{sha1}";
+    std::string shards = "\"future\": {\"type\": \"lfs\", \"url\": \"" + url + "\"},\n\"untyped\": {\"url\": \"" + url + "\"},\n\"mismatch\": {\"type\": \"http\", \"url\": \"" + url + "\"},\n"
+        "\"no-url\": {\"type\": \"torrent\", \"magnet\": \"magnet:?xt=urn:btih:0\"},\n\"local\": {\"type\": \"file\", \"url\": \"" + url + "\"}";
+    std::string skipped = R"({"id": "future"}, {"id": "untyped"}, {"id": "mismatch"}, {"id": "no-url"})";
+    std::string index = index_text(shards, entry(ABC_SHA1, ABC_SHA256, skipped + R"(, {"id": "local"})") + ",\n" + entry(EMPTY_SHA1, EMPTY_SHA256, skipped));
+    conta::Config config = index_config(scratch, {publish(scratch / "site", index)});
+    std::string path, error;
+    ASSERT_TRUE(conta::resolve(config, ABC_SHA1, path, error)) << error;
+    ASSERT_EQ(read_text(path), "abc");
+    ASSERT_FALSE(conta::resolve(config, EMPTY_SHA1, path, error));
+    for(const std::string& expected: {std::string("skipped shard future, unsupported type lfs"), std::string("skipped shard untyped, unsupported type (none)"), "skipped shard mismatch, unsupported url " + url + " for type http", std::string("skipped shard no-url, unsupported type torrent")}){
+        EXPECT_NE(error.find(expected), std::string::npos) << expected << "\n" << error;
+    }
+}
+
+TEST(UTILS_CONTA, CONFIGURED_SHARD_SCHEMES){
+    conta::Config config;
+    std::string protocol, url, failure;
+    EXPECT_FALSE(conta::detail::configured_shard_location(config, "magnet:?xt=urn:btih:0", ABC_SHA1, "", protocol, url, failure));
+    EXPECT_EQ(failure, "unsupported scheme magnet:");
+    EXPECT_FALSE(conta::detail::configured_shard_location(config, "https:example.invalid", ABC_SHA1, "", protocol, url, failure));
+    EXPECT_EQ(failure, "unsupported scheme https:");
+    EXPECT_TRUE(conta::detail::configured_shard_location(config, "C:\\data", ABC_SHA1, "", protocol, url, failure)) << failure;
+    EXPECT_EQ(protocol, "file");
+    EXPECT_TRUE(conta::detail::configured_shard_location(config, "https://host/data", ABC_SHA1, "", protocol, url, failure)) << failure;
+    EXPECT_EQ(protocol, "http");
+    EXPECT_EQ(url, std::string("https://host/data/") + ABC_SHA1);
+    EXPECT_TRUE(conta::detail::configured_shard_location(config, "file:///data/", ABC_SHA1, "", protocol, url, failure)) << failure;
+    EXPECT_EQ(protocol, "file");
+    EXPECT_EQ(url, std::string("file:///data/") + ABC_SHA1);
+}
+
+TEST(UTILS_CONTA, SHARDS_AND_HUGGINGFACE_ENVIRONMENT){
+    std::filesystem::path scratch = scratch_directory();
+    ScopedEnvironment environment;
+    for(const char* name: {"HF_TOKEN", "HF_TOKEN_PATH", "HF_HOME", "HF_ENDPOINT", "XDG_CACHE_HOME"}){
+        environment.set(name, "");
+    }
+    environment.set("HOME", scratch.string());
+    environment.set("USERPROFILE", scratch.string());
+    environment.set("CONTA_SHARDS", " /a\tfile:///b\n https://c/{sha1} ");
+    conta::Config config = conta::config_from_environment();
+    EXPECT_EQ(config.shards, (std::vector<std::string>{"/a", "file:///b", "https://c/{sha1}"}));
+    EXPECT_EQ(config.huggingface_endpoint, "https://huggingface.co");
+    EXPECT_EQ(config.huggingface_token, "");
+    write_file(scratch / ".cache" / "huggingface" / "token", "from-home\n");
+    EXPECT_EQ(conta::config_from_environment().huggingface_token, "from-home");
+    environment.set("HF_HOME", (scratch / "hf").string());
+    write_file(scratch / "hf" / "token", "from-hf-home");
+    EXPECT_EQ(conta::config_from_environment().huggingface_token, "from-hf-home");
+    environment.set("HF_TOKEN_PATH", (scratch / "explicit").string());
+    write_file(scratch / "explicit", " from-path ");
+    EXPECT_EQ(conta::config_from_environment().huggingface_token, "from-path");
+    environment.set("HF_TOKEN", "from-variable");
+    environment.set("HF_ENDPOINT", "https://mirror.example/");
+    config = conta::config_from_environment();
+    EXPECT_EQ(config.huggingface_token, "from-variable");
+    EXPECT_EQ(conta::detail::authorization(config, "huggingface", "https://mirror.example/data"), "Bearer from-variable");
 }
 
 TEST(UTILS_CONTA, NETWORK_INDEX){

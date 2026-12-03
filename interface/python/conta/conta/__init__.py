@@ -1,6 +1,6 @@
 """Client for the sha1 content-addressed asset store; the index contract (format 1) is in README.md, and conta.index generates the index.
 
-Protocol twin of the C++ client (include/conta/conta.h): plain and gzip blobs share one cache as <sha1> and <sha1>.gz; downloads are verified against their decoded hashes, published by atomic rename and deduplicated across threads, processes and hosts through <sha1>.lock. load() returns bytes and prefers compressed storage; resolve() returns a plain filesystem path. CONTA_CACHE selects the shared cache and CONTA_SEARCH_PATH adds read-only directories searched after it. Failures raise ContaError.
+Protocol twin of the C++ client (include/conta/conta.h): plain and gzip blobs share one cache as <sha1> and <sha1>.gz; downloads are verified against their decoded hashes, published by atomic rename and deduplicated across threads, processes and hosts through <sha1>.lock. load() returns bytes and prefers compressed storage; resolve() returns a plain filesystem path. CONTA_CACHE selects the shared cache, CONTA_SEARCH_PATH adds read-only directories searched after it, and CONTA_SHARDS adds locations copied into the cache before the index is consulted. Failures raise ContaError.
 
 A reference is a bare 40-hex sha1, a "conta:<sha1>" string, or a store manifest entry
 {"description": ..., "hash": ...}; only the hash is used.
@@ -42,6 +42,9 @@ _HEX = set("0123456789abcdef")
 _ALPHANUMERIC = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _URL_CHARACTERS = _ALPHANUMERIC | set("._~:/?&=+,;@-#")
 _LOCATION_CHARACTERS = _ALPHANUMERIC | set("._~-/")
+_SCHEME_CHARACTERS = _ALPHANUMERIC | set("+.-")
+_PROTOCOL_SCHEMES = {"file": ("file",), "http": ("http", "https"), "huggingface": ("http", "https")}
+_SHARD_SCHEMES = {"file": "file", "http": "http", "https": "http", "huggingface": "huggingface"}
 _WINDOWS = os.name == "nt"
 
 
@@ -55,11 +58,28 @@ class Config:
     entry_points: list = field(default_factory=lambda: list(ENTRY_POINTS))
     compressed_cache: bool = True
     search_paths: list = field(default_factory=list)
+    shards: list = field(default_factory=list)
+    huggingface_endpoint: str = "https://huggingface.co"
+    huggingface_token: str = field(default="", repr=False)
+
+
+def _huggingface_token():
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if token:
+        return token
+    home = os.environ.get("HF_HOME") or os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "huggingface")
+    try:
+        return Path(os.environ.get("HF_TOKEN_PATH") or os.path.join(home, "token")).read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
 
 
 def config_from_environment():
     config = Config()
     config.search_paths = [path for path in os.environ.get("CONTA_SEARCH_PATH", "").split(os.pathsep) if path]
+    config.shards = os.environ.get("CONTA_SHARDS", "").split()
+    config.huggingface_endpoint = (os.environ.get("HF_ENDPOINT") or config.huggingface_endpoint).rstrip("/")
+    config.huggingface_token = _huggingface_token()
     config.cache = os.environ.get("CONTA_CACHE", "")
     if not config.cache:
         if _WINDOWS:
@@ -137,9 +157,17 @@ def _unique_suffix():
     return f"{os.getpid()}-{secrets.token_hex(4)}"
 
 
+def _origin(url):
+    return urllib.parse.urlsplit(url)[:2]
+
+
 class _RedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, new_url):  # urllib before Python 3.11 refuses 308
-        return super().redirect_request(request, fp, 307 if code == 308 else code, message, headers, new_url)
+        redirected = super().redirect_request(request, fp, 307 if code == 308 else code, message, headers, new_url)
+        authorization = request.unredirected_hdrs.get("Authorization")
+        if redirected is not None and authorization and _origin(new_url) == _origin(request.full_url):  # like curl: the token follows redirects within its host only
+            redirected.add_unredirected_header("Authorization", authorization)
+        return redirected
 
     http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
 
@@ -147,9 +175,30 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_RedirectHandler)
 
 
-def _stream(url, file, digests=()):
+def _authorization(config, protocol, url):
+    if protocol == "huggingface" and config.huggingface_token and url.startswith(config.huggingface_endpoint.rstrip("/") + "/"):
+        return f"Bearer {config.huggingface_token}"
+    return ""
+
+
+def _file_path(url):
+    path = url[len("file://"):]
+    return path[1:] if _WINDOWS and path[2:3] == ":" else path
+
+
+def _open(url, authorization):
+    if url.startswith("file://"):
+        return open(_file_path(url), "rb")
     request = urllib.request.Request(url, headers={"User-Agent": "conta"})
-    with _OPENER.open(request, timeout=_CONNECT_TIMEOUT) as response:
+    if authorization:
+        request.add_unredirected_header("Authorization", authorization)
+    return _OPENER.open(request, timeout=_CONNECT_TIMEOUT)
+
+
+def _stream(url, file, digests=(), authorization="", announcement=""):
+    with _open(url, authorization) as response:
+        if announcement:
+            print(announcement, file=sys.stderr)
         read = getattr(response, "read1", response.read)
         window_start, window_bytes = time.monotonic(), 0
         while True:
@@ -267,17 +316,16 @@ def _decode_gzip(path, sha1, sha256, target=None):
             temporary.unlink(missing_ok=True)
 
 
-def _fetch_blob(url, sha1, sha256, description, target, compressed=False, in_memory=False):
+def _fetch_blob(url, authorization, sha1, sha256, description, target, compressed=False, in_memory=False):
     stored = Path(f"{target}.gz") if compressed else target
     temporary = Path(f"{stored}.partial.{_unique_suffix()}")
     described = f"{sha1} ({_printable(description)})" if description else sha1
-    print(f"conta: downloading {described} from {url}", file=sys.stderr)
     digests = []
 
     def action():
         digests[:] = [hashlib.sha1(usedforsecurity=False), hashlib.sha256()]
         with open(temporary, "wb") as file:
-            _stream(url, file, () if compressed else digests)
+            _stream(url, file, () if compressed else digests, authorization, f"conta: downloading {described} from {url}")
 
     try:
         failure = _attempt(action)
@@ -394,11 +442,17 @@ class _Entry:
 
 
 @dataclass
+class _ShardSource:
+    type: str
+    url: str
+
+
+@dataclass
 class _Index:
     source: str
     sha256: str
     entry_count: int
-    shard_urls: dict
+    shard_table: dict
     entries: dict
 
 
@@ -410,7 +464,7 @@ def _parse_index(data, wanted, source):
     document = _parse_json(data)
     if not isinstance(document, dict) or not isinstance(document.get("shards"), dict) or not isinstance(document.get("entries"), list):
         return None
-    shard_urls = {shard: spec["url"] for shard, spec in document["shards"].items() if isinstance(spec, dict) and isinstance(spec.get("url"), str) and spec["url"]}
+    shard_table = {shard: _ShardSource(_text(spec.get("type")), _text(spec.get("url"))) for shard, spec in document["shards"].items() if isinstance(spec, dict)}
     entries, entry_count = {}, 0
     for item in document["entries"]:
         if not isinstance(item, dict) or not _is_hex(item.get("sha1"), 40) or not _is_hex(item.get("sha256"), 64):
@@ -425,7 +479,7 @@ def _parse_index(data, wanted, source):
                     size = shard.get("size") if isinstance(shard.get("size"), dict) else {}
                     locations.append(_Shard(shard["id"], [extension for extension in size if extension != "raw"]))
             entries[sha1] = _Entry(item["sha256"], locations, _text(item.get("description")), _text(item.get("notice")))
-    return _Index(source, hashlib.sha256(data).hexdigest(), entry_count, shard_urls, entries)
+    return _Index(source, hashlib.sha256(data).hexdigest(), entry_count, shard_table, entries)
 
 
 def _is_document_url(url):
@@ -466,7 +520,22 @@ def _find_entry(session, sha1):
     return next((index.entries[sha1] for index in session.indexes if sha1 in index.entries), None)
 
 
-def _try_index(session, index, sha1, target, report, in_memory):
+def _try_location(config, session, protocol, url, gzip_advertised, sha1, sha256, description, target, report, in_memory):
+    authorization = _authorization(config, protocol, url)
+    parts = urllib.parse.urlsplit(url)
+    gzip_url = urllib.parse.urlunsplit(parts._replace(path=parts.path + ".gz"))
+    for location, compressed in [(gzip_url, True), (url, False)] if gzip_advertised else [(url, False)]:
+        if location in session.attempted_urls:
+            continue
+        session.attempted_urls.add(location)
+        result, failure = _fetch_blob(location, authorization, sha1, sha256, description, target, compressed, in_memory)
+        if failure is None:
+            return result
+        report.append(f"{location}: {failure}")
+    return None
+
+
+def _try_index(config, session, index, sha1, target, report, in_memory):
     entry = index.entries.get(sha1)
     if entry is None:
         report.append(f"{index.source}: does not list it")
@@ -474,25 +543,57 @@ def _try_index(session, index, sha1, target, report, in_memory):
     if not entry.shards:
         report.append(f"{index.source}: lists no location")
     for shard in entry.shards:
-        if shard.id not in index.shard_urls:
+        source = index.shard_table.get(shard.id)
+        if source is None:
             report.append(f"{index.source}: shard {shard.id} is not in its shard table")
             continue
-        url = _shard_location(index.shard_urls[shard.id], sha1, entry.sha256)
-        if url is None:
-            report.append(f"{index.source}: skipped shard {shard.id}, unsupported url {index.shard_urls[shard.id]}")
+        if source.type not in _PROTOCOL_SCHEMES:
+            report.append(f"{index.source}: skipped shard {shard.id}, unsupported type {source.type or '(none)'}")
             continue
-        parts = urllib.parse.urlsplit(url)
-        gzip_url = urllib.parse.urlunsplit(parts._replace(path=parts.path + ".gz"))
-        urls = [(gzip_url, True), (url, False)] if "gz" in shard.compressed else [(url, False)]
-        for location, compressed in urls:
-            if location in session.attempted_urls:
-                continue
-            session.attempted_urls.add(location)
-            result, failure = _fetch_blob(location, sha1, entry.sha256, entry.description, target, compressed, in_memory)
-            if failure is None:
-                return result
-            report.append(f"{location}: {failure}")
+        url = _shard_location(source.url, sha1, entry.sha256)
+        if url is None or urllib.parse.urlsplit(url).scheme not in _PROTOCOL_SCHEMES[source.type]:
+            report.append(f"{index.source}: skipped shard {shard.id}, unsupported url {source.url} for type {source.type}")
+            continue
+        result = _try_location(config, session, source.type, url, "gz" in shard.compressed, sha1, entry.sha256, entry.description, target, report, in_memory)
+        if result is not None:
+            return result
     return None
+
+
+def _configured_shard_location(config, shard, sha1, sha256):
+    location = shard if "{sha1}" in shard or "{sha256}" in shard else shard.rstrip("/") + "/{sha1}"
+    scheme, separator, rest = location.partition(":")
+    if not separator or len(scheme) < 2 or not scheme[0].isalpha() or not set(scheme) <= _SCHEME_CHARACTERS:  # one letter is a Windows drive
+        path = Path(os.path.abspath(location)).as_posix()
+        protocol, location = "file", "file://" + ("" if path.startswith("/") else "/") + path
+    elif scheme not in _SHARD_SCHEMES or not rest.startswith("//"):
+        return None, None, f"unsupported scheme {scheme}:"
+    elif scheme == "huggingface":
+        segments = rest[2:].split("/")
+        repository_length = 3 if segments[0] in ("datasets", "spaces") else 2
+        if len(segments) <= repository_length or not all(segments[:repository_length]):
+            return None, None, "expected huggingface://[datasets/|spaces/]<owner>/<repository>[@<revision>]/<path>"
+        name, _, revision = segments[repository_length - 1].partition("@")
+        repository = "/".join(segments[:repository_length - 1] + [name])
+        protocol, location = "huggingface", f"{config.huggingface_endpoint.rstrip('/')}/{repository}/resolve/{revision or 'main'}/{'/'.join(segments[repository_length:])}"
+    else:
+        protocol = _SHARD_SCHEMES[scheme]
+    if "{sha256}" in location and not sha256:
+        return None, None, "needs the sha256, which the cached index does not list"
+    location = location.replace("{sha1}", sha1).replace("{sha256}", sha256)
+    if "{" in location or "}" in location:
+        return None, None, "unsupported placeholder"
+    return protocol, location, None
+
+
+def _try_configured_shard(config, session, shard, sha1, target, report, in_memory):
+    entry = _find_entry(session, sha1)
+    sha256, description = (entry.sha256, entry.description) if entry else ("", "")
+    protocol, url, failure = _configured_shard_location(config, shard, sha1, sha256)
+    if failure:
+        report.append(f"{shard}: {failure}")
+        return None
+    return _try_location(config, session, protocol, url, True, sha1, sha256, description, target, report, in_memory)
 
 
 def _load_cached_index(config, session):
@@ -550,7 +651,7 @@ def _visit_entry_point(config, session, sha1, target, report, in_memory):
         except OSError:
             temporary.unlink(missing_ok=True)
     session.indexes.append(index)
-    return _try_index(session, index, sha1, target, report, in_memory)
+    return _try_index(config, session, index, sha1, target, report, in_memory)
 
 
 def _failure_message(session, sha1, report):
@@ -624,8 +725,12 @@ def _acquire_one(config, session, reference, in_memory=False):
             return result
         if not session.cached_index_loaded:
             _load_cached_index(config, session)
+        for shard in config.shards:
+            result = _try_configured_shard(config, session, shard, sha1, target, report, in_memory)
+            if result is not None:
+                return result
         for index in list(session.indexes):
-            result = _try_index(session, index, sha1, target, report, in_memory)
+            result = _try_index(config, session, index, sha1, target, report, in_memory)
             if result is not None:
                 return result
         while session.next_entry_point < len(config.entry_points):
@@ -674,7 +779,7 @@ def main(arguments=None):
     if not arguments:
         print("Usage: conta <sha1|conta:sha1> [more hashes ...]", file=sys.stderr)
         print("Resolves content-addressed blobs to local filesystem paths (downloading into the cache through the conta index if required) and prints one path per line.", file=sys.stderr)
-        print("Environment: CONTA_CACHE (cache directory), CONTA_SEARCH_PATH (extra read-only directories, each also searched in its data/ and */data/ subdirectories, separated by the platform path separator).", file=sys.stderr)
+        print("Environment: CONTA_CACHE (cache directory), CONTA_SEARCH_PATH (extra read-only directories, each also searched in its data/ and */data/ subdirectories, separated by the platform path separator), CONTA_SHARDS (whitespace-separated directories, file://, http(s):// or huggingface:// locations tried before the index, appending /<sha1> unless they contain {sha1}), HF_TOKEN/HF_ENDPOINT (Hugging Face access).", file=sys.stderr)
         print("Index maintenance: conta index {ingest,scan,build,check} <index_path> ... (conta index --help).", file=sys.stderr)
         return 1
     if arguments[0] == "index":
