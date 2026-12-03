@@ -109,8 +109,8 @@ def camera_bases(positions, forwards, ups, fov, aspect):
     return np.concatenate([positions, dir_00, du, -dv], axis=-1).astype(np.float32)
 
 
-def main():
-    parser = argparse.ArgumentParser()
+def main(arguments=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description="Measure HyperLux rendering throughput in the simulator-matrix benchmark configuration.")
     parser.add_argument("-m", "--model", default=None,
                         help="GLB path or conta reference (default: ProcTHOR-Train-1 from Train200)")
     parser.add_argument("--width", type=int, default=64)
@@ -126,7 +126,7 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--camera-input", choices=("static", "host", "dlpack", "direct"), default="static")
     parser.add_argument("--camera-sets", type=int, default=100)
-    arguments = parser.parse_args()
+    arguments = parser.parse_args(arguments)
 
     WIDTH, HEIGHT = arguments.width, arguments.height
     NUM_CAMERAS = arguments.cameras

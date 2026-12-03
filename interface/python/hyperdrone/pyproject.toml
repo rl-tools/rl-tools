@@ -32,7 +32,7 @@ path = "hyperdrone/__init__.py"
 packages = ["hyperdrone"]
 
 [project.scripts]
-hyperdrone = "hyperlux.examples.benchmark:main"
+hyperdrone = "hyperdrone.__main__:main"
 
 [tool.hatch.build.targets.sdist]
 only-include = ["hyperdrone", "README.md", "pyproject.toml"]
