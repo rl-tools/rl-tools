@@ -851,7 +851,7 @@ class ClientRoundTripTests(unittest.TestCase):
         shutil.copyfile(self.version / "generated" / "index.json", self.cache / conta.CACHED_INDEX_NAME)
         environment = {key: value for key, value in os.environ.items() if not key.startswith("CONTA_")}
         environment["CONTA_CACHE"] = str(self.cache)
-        result = subprocess.run([str(cli), self.sha1], capture_output=True, text=True, env=environment)
+        result = subprocess.run([str(cli), "download", self.sha1], capture_output=True, text=True, env=environment)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(Path(result.stdout.strip()), self.cache / self.sha1)
         self.assertEqual((self.cache / self.sha1).read_bytes(), self.payload)

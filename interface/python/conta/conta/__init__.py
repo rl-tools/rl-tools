@@ -6,6 +6,7 @@ A reference is a bare 40-hex sha1, a "conta:<sha1>" string, or a store manifest 
 {"description": ..., "hash": ...}; only the hash is used.
 """
 
+import argparse
 import filecmp
 import gzip
 import hashlib
@@ -454,6 +455,7 @@ class _Index:
     entry_count: int
     shard_table: dict
     entries: dict
+    data: bytes = field(repr=False)
 
 
 def _text(value):
@@ -479,7 +481,7 @@ def _parse_index(data, wanted, source):
                     size = shard.get("size") if isinstance(shard.get("size"), dict) else {}
                     locations.append(_Shard(shard["id"], [extension for extension in size if extension != "raw"]))
             entries[sha1] = _Entry(item["sha256"], locations, _text(item.get("description")), _text(item.get("notice")))
-    return _Index(source, hashlib.sha256(data).hexdigest(), entry_count, shard_table, entries)
+    return _Index(source, hashlib.sha256(data).hexdigest(), entry_count, shard_table, entries, data)
 
 
 def _is_document_url(url):
@@ -611,9 +613,7 @@ def _load_cached_index(config, session):
     session.indexes.append(index)
 
 
-def _visit_entry_point(config, session, sha1, target, report, in_memory):
-    entry_point = config.entry_points[session.next_entry_point]
-    session.next_entry_point += 1
+def _refresh_index(config, session, entry_point, report):
     print(f"conta: refreshing the index from {entry_point}", file=sys.stderr)
     meta_data, failure = _fetch_bytes(entry_point)
     if failure:
@@ -624,9 +624,9 @@ def _visit_entry_point(config, session, sha1, target, report, in_memory):
         report.append(f"{entry_point}: not a format 1 meta.json")
         return None
     location, listed_sha256 = meta
-    if any(index.sha256 == listed_sha256 for index in session.indexes):
-        report.append(f"{entry_point}: serves the index already searched")
-        return None
+    known = next((index for index in session.indexes if index.sha256 == listed_sha256), None)
+    if known is not None:
+        return known
     index_url = _resolve_location(entry_point, location)
     if index_url is None:
         report.append(f"{entry_point}: unsupported index.location {location}")
@@ -651,6 +651,19 @@ def _visit_entry_point(config, session, sha1, target, report, in_memory):
         except OSError:
             temporary.unlink(missing_ok=True)
     session.indexes.append(index)
+    return index
+
+
+def _visit_entry_point(config, session, sha1, target, report, in_memory):
+    entry_point = config.entry_points[session.next_entry_point]
+    session.next_entry_point += 1
+    searched = len(session.indexes)
+    index = _refresh_index(config, session, entry_point, report)
+    if index is None:
+        return None
+    if len(session.indexes) == searched:
+        report.append(f"{entry_point}: serves the index already searched")
+        return None
     return _try_index(config, session, index, sha1, target, report, in_memory)
 
 
@@ -669,10 +682,14 @@ def _failure_message(session, sha1, report):
     return message
 
 
-def _cache_path(config, sha1):
+def _cache_directory(config):
     if not config.cache:
         raise ContaError("conta: cannot determine cache directory: set " + ("CONTA_CACHE or LOCALAPPDATA" if _WINDOWS else "CONTA_CACHE, XDG_CACHE_HOME, or HOME"))
-    return Path(config.cache) / sha1
+    return Path(config.cache)
+
+
+def _cache_path(config, sha1):
+    return _cache_directory(config) / sha1
 
 
 def _search_directories(config):
@@ -774,25 +791,102 @@ def resolve_all(references, config=None):
     return [_acquire_one(config, session, reference) for reference in references]
 
 
+_SEARCH_SCOPES = ("all", "descriptions", "hashes")
+
+
+def _search(config, query, scope="all"):
+    """Index entries matching query as on https://conta.rl.tools, sorted by sha1; the index is refreshed as on a cache miss, or read from the cache when no entry point answers."""
+    _cache_directory(config).mkdir(parents=True, exist_ok=True)
+    session, report = _Session(set()), []
+    _load_cached_index(config, session)
+    index = None
+    for entry_point in config.entry_points:
+        index = _refresh_index(config, session, entry_point, report)
+        if index is not None:
+            break
+    if index is None:
+        if not session.indexes:
+            raise ContaError("conta: cannot load the index" + "".join(f"\n  {_printable(line)}" for line in report))
+        index = session.indexes[0]
+        print(f"conta: no entry point answered, searching the cached index {index.source}", file=sys.stderr)
+    terms = query.lower().split()
+    matches = []
+    for entry in _parse_json(index.data)["entries"]:
+        if not isinstance(entry, dict) or not _is_hex(entry.get("sha1"), 40) or not _is_hex(entry.get("sha256"), 64):
+            continue
+        description = _text(entry.get("description")).lower()
+        if all((scope != "hashes" and term in description) or (scope != "descriptions" and (term in entry["sha1"] or term in entry["sha256"])) for term in terms):
+            matches.append(entry)
+    return sorted(matches, key=lambda entry: entry["sha1"])
+
+
+def _format_size(size):
+    if type(size) is not int:
+        return "?"
+    units, unit, value = ("B", "KiB", "MiB", "GiB", "TiB", "PiB"), 0, size
+    while value >= 1024 and unit + 1 < len(units):
+        value, unit = value / 1024, unit + 1
+    return f"{value:.2f} {units[unit]}" if unit else f"{value} B"
+
+
+def _raw_size(entry):
+    locations = entry.get("shards") if isinstance(entry.get("shards"), list) else []
+    size = locations[0].get("size") if locations and isinstance(locations[0], dict) else None
+    return size.get("raw") if isinstance(size, dict) else None
+
+
+_ENVIRONMENT = "environment: CONTA_CACHE (cache directory), CONTA_SEARCH_PATH (extra read-only directories, each also searched in its data/ and */data/ subdirectories, separated by the platform path separator), CONTA_SHARDS (whitespace-separated directories, file://, http(s):// or huggingface:// locations tried before the index, appending /<sha1> unless they contain {sha1}), HF_TOKEN/HF_ENDPOINT (Hugging Face access)"
+_USAGE = f"""usage: conta download <sha1|conta:sha1>...
+       conta search [--scope {{{",".join(_SEARCH_SCOPES)}}}] <term>...
+       conta index {{ingest,scan,build,check}} <index> ...
+
+download  resolve blobs to local paths, downloading them into the cache when needed; prints one path per line
+search    search the index as on https://conta.rl.tools; prints sha1, size and description of each match
+index     maintain a conta-index checkout
+
+{_ENVIRONMENT}"""
+
+
 def main(arguments=None):
     arguments = sys.argv[1:] if arguments is None else arguments
-    if not arguments:
-        print("Usage: conta <sha1|conta:sha1> [more hashes ...]", file=sys.stderr)
-        print("Resolves content-addressed blobs to local filesystem paths (downloading into the cache through the conta index if required) and prints one path per line.", file=sys.stderr)
-        print("Environment: CONTA_CACHE (cache directory), CONTA_SEARCH_PATH (extra read-only directories, each also searched in its data/ and */data/ subdirectories, separated by the platform path separator), CONTA_SHARDS (whitespace-separated directories, file://, http(s):// or huggingface:// locations tried before the index, appending /<sha1> unless they contain {sha1}), HF_TOKEN/HF_ENDPOINT (Hugging Face access).", file=sys.stderr)
-        print("Index maintenance: conta index {ingest,scan,build,check} <index_path> ... (conta index --help).", file=sys.stderr)
-        return 1
-    if arguments[0] == "index":
+    command, options = (arguments[0], arguments[1:]) if arguments else ("", [])
+    if command == "index":
         from . import index
-        return index.main(arguments[1:])
-    try:
-        paths = resolve_all(arguments)
-    except ContaError as error:
-        print(error, file=sys.stderr)
-        return 1
-    for path in paths:
-        print(path)
-    return 0
+        return index.main(options)
+    if command == "download":
+        parser = argparse.ArgumentParser(prog="conta download", description="Resolve blobs to local paths, downloading them into the cache when needed, and print one path per line.", epilog=_ENVIRONMENT)
+        parser.add_argument("references", nargs="+", metavar="sha1|conta:sha1")
+        try:
+            paths = resolve_all(parser.parse_args(options).references)
+        except ContaError as error:
+            print(error, file=sys.stderr)
+            return 1
+        for path in paths:
+            print(path)
+        return 0
+    if command == "search":
+        parser = argparse.ArgumentParser(prog="conta search", description="Search the index as on https://conta.rl.tools: list the entries whose description or hash contains every term, ignoring case, sorted by SHA-1, one tab-separated sha1, size and description per line; exit 1 without matches.")
+        parser.add_argument("--scope", choices=_SEARCH_SCOPES, default="all", help="what the terms are matched against (default: all)")
+        parser.add_argument("terms", nargs="+", metavar="term")
+        parsed = parser.parse_args(options)
+        try:
+            matches = _search(config_from_environment(), " ".join(parsed.terms), parsed.scope)
+        except ContaError as error:
+            print(error, file=sys.stderr)
+            return 1
+        for entry in matches:
+            description = "".join(character if character.isprintable() else "?" for character in _text(entry.get("description")))
+            print(f"{entry['sha1']}\t{_format_size(_raw_size(entry))}\t{description}")
+        if not matches:
+            print("conta: no matches", file=sys.stderr)
+        return 0 if matches else 1
+    if command in ("-h", "--help"):
+        print(_USAGE)
+        return 0
+    print(_USAGE, file=sys.stderr)
+    if command:
+        print(f'conta: unknown command "{_printable(command)}"; blobs are resolved with "conta download <sha1>"', file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

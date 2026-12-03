@@ -15,7 +15,7 @@ Default Wasmtime location: `.dependencies/build/wasm/wasmtime-v*-*/wasmtime` (ex
 
 ```bash
 wasmtime=/absolute/path/to/wasmtime
-scene=$(./build/src/conta/conta conta:<sha1 from golden_manifest.h>)
+scene=$(./build/src/conta/conta download conta:<sha1 from golden_manifest.h>)
 output="$PWD/build/goldens"
 mkdir -p "$output"
 

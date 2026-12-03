@@ -252,7 +252,7 @@ def test_search_paths_cpp_environment_and_shared_cache(tmp_path, compressed):
     write_store_blob(extra, ABC_SHA1 + (".gz" if compressed else ""), gzip.compress(b"abc", mtime=0) if compressed else b"abc")
     environment = cli_environment(cache)
     environment["CONTA_SEARCH_PATH"] = os.pathsep.join(["", str(tmp_path / "missing"), "", str(extra), ""])
-    result = subprocess.run([str(cli), ABC_SHA1], capture_output=True, text=True, env=environment)
+    result = subprocess.run([str(cli), "download", ABC_SHA1], capture_output=True, text=True, env=environment)
     if compressed and result.returncode != 0 and "CONTA_ENABLE_ZLIB" in result.stderr:
         pytest.skip("conta CLI was built without zlib")
     assert result.returncode == 0, result.stderr
@@ -267,7 +267,7 @@ def test_cache_interop_python_to_cpp(tmp_path):
     write_store_blob(store, ABC_SHA1, b"abc")
     python_path = conta.resolve(ABC_SHA1, config(tmp_path, store=store))
     result = subprocess.run(
-        [str(cli), ABC_SHA1], capture_output=True, text=True,
+        [str(cli), "download", ABC_SHA1], capture_output=True, text=True,
         env=cli_environment(tmp_path / "cache"),
     )
     assert result.returncode == 0, result.stderr
@@ -279,7 +279,7 @@ def test_cpp_waits_for_python_lock(tmp_path):
     cache = tmp_path / "cache"
     cache.mkdir()
     with conta._DownloadLock(cache / f"{ABC_SHA1}.lock"):
-        process = subprocess.Popen([str(cli), ABC_SHA1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=cli_environment(cache))
+        process = subprocess.Popen([str(cli), "download", ABC_SHA1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=cli_environment(cache))
         assert "conta: waiting for" in process.stderr.readline()
         write_store_blob(cache, ABC_SHA1, b"abc")
     stdout, stderr = process.communicate(timeout=10)
@@ -295,7 +295,7 @@ def test_default_cache_path_cpp(tmp_path):
     environment = {key: value for key, value in os.environ.items() if not key.startswith("CONTA_") and key != "XDG_CACHE_HOME"}
     environment["HOME"] = str(tmp_path)
     environment["LOCALAPPDATA"] = str(tmp_path / "local")
-    result = subprocess.run([str(cli), ABC_SHA1], capture_output=True, text=True, env=environment)
+    result = subprocess.run([str(cli), "download", ABC_SHA1], capture_output=True, text=True, env=environment)
     assert result.returncode == 0, result.stderr
     assert Path(result.stdout.strip()) == expected / ABC_SHA1
 
@@ -489,7 +489,7 @@ def test_cached_index_interop_python_to_cpp(tmp_path):
     index = index_text(local_shard(tmp_path / "store"), entry(ABC_SHA1, ABC_SHA256))
     conta.resolve(ABC_SHA1, index_config(tmp_path, [publish(tmp_path / "site", index)]))
     (tmp_path / "cache" / ABC_SHA1).unlink()
-    result = subprocess.run([str(cli), ABC_SHA1], capture_output=True, text=True, env=cli_environment(tmp_path / "cache"))
+    result = subprocess.run([str(cli), "download", ABC_SHA1], capture_output=True, text=True, env=cli_environment(tmp_path / "cache"))
     assert result.returncode == 0, result.stderr
     assert Path(result.stdout.strip()) == tmp_path / "cache" / ABC_SHA1
     assert "refreshing the index" not in result.stderr
@@ -873,7 +873,7 @@ def test_gzip_cache_interop_python_to_cpp(tmp_path):
     assert conta.load(ABC_SHA1, settings) == b"abc"
     cache = tmp_path / "cache"
     assert not (cache / ABC_SHA1).exists()
-    result = subprocess.run([str(cli), ABC_SHA1], capture_output=True, text=True, env=cli_environment(cache))
+    result = subprocess.run([str(cli), "download", ABC_SHA1], capture_output=True, text=True, env=cli_environment(cache))
     assert result.returncode == 0, result.stderr
     assert Path(result.stdout.strip()) == cache / ABC_SHA1
     assert (cache / ABC_SHA1).read_bytes() == b"abc"
@@ -1069,10 +1069,80 @@ def test_cpp_huggingface_token_follows_same_host_redirects_only(tmp_path, huggin
     cache = tmp_path / "cache"
     environment = cli_environment(cache)
     environment.update(CONTA_SHARDS=f"{endpoint}/plain huggingface://datasets/owner/repository/data", HF_ENDPOINT=endpoint, HF_TOKEN="secret")
-    result = subprocess.run([str(cli), ABC_SHA1], capture_output=True, text=True, env=environment)
+    result = subprocess.run([str(cli), "download", ABC_SHA1], capture_output=True, text=True, env=environment)
     assert result.returncode == 0, result.stderr
     assert (cache / ABC_SHA1).read_bytes() == b"abc"
     assert [request for request in requests if not request[0].endswith(".gz")] == [(f"/plain/{ABC_SHA1}", None)] + HUGGINGFACE_REQUESTS
     assert all(authorization == ("Bearer secret" if path.startswith("/datasets/") else None) for path, authorization in requests if path.endswith(".gz"))
     assert "secret" not in result.stderr
     assert not list(cache.glob("*.partial.*"))
+
+
+def search_index():
+    def described(sha1, sha256, description, raw):
+        return f'{{"sha1": "{sha1}", "sha256": "{sha256}", "shards": [{{"id": "local", "size": {{"raw": {raw}}}}}], "description": "{description}"}}'
+    entries = [described(ABC_SHA1, ABC_SHA256, "datasets/ProcTHOR-Train-1.glb", 3), described(EMPTY_SHA1, EMPTY_SHA256, "datasets/ProcTHOR-Train-10.glb", 0), described(HELLO_SHA1, HELLO_SHA256, "scenes/HSSD/kitchen\\u0009v2.glb", 1536)]
+    return index_text('"local": {"type": "http", "url": "https://example.invalid/{sha1}"}', ",\n".join(entries))
+
+
+def test_search_matches_like_the_website(tmp_path):
+    settings = index_config(tmp_path, [publish(tmp_path / "site", search_index())])
+
+    def search(query, scope="all"):
+        return [entry["sha1"] for entry in conta._search(settings, query, scope)]
+
+    assert search("procthor train-1") == [ABC_SHA1, EMPTY_SHA1]
+    assert search("  PROCTHOR   Train-10 ") == [EMPTY_SHA1]
+    assert search("procthor kitchen") == []
+    assert search(ABC_SHA1[:8]) == [ABC_SHA1]
+    assert search(HELLO_SHA256[-8:]) == [HELLO_SHA1]
+    assert search("hssd " + HELLO_SHA1[:6]) == [HELLO_SHA1]
+    assert search(ABC_SHA1[:8], "descriptions") == []
+    assert search("procthor", "hashes") == []
+
+
+def test_search_refreshes_the_cached_index_and_falls_back_to_it(tmp_path, capsys):
+    settings = index_config(tmp_path, [publish(tmp_path / "site", search_index())])
+    assert [entry["sha1"] for entry in conta._search(settings, "hssd")] == [HELLO_SHA1]
+    assert (tmp_path / "cache" / conta.CACHED_INDEX_NAME).exists()
+    assert [entry["sha1"] for entry in conta._search(settings, "hssd")] == [HELLO_SHA1]
+    assert "searching the cached index" not in capsys.readouterr().err
+    settings.entry_points = [file_url(tmp_path / "missing" / "meta.json")]
+    assert [entry["sha1"] for entry in conta._search(settings, "hssd")] == [HELLO_SHA1]
+    assert "searching the cached index" in capsys.readouterr().err
+    settings.cache = str(tmp_path / "empty-cache")
+    with pytest.raises(conta.ContaError, match="cannot load the index"):
+        conta._search(settings, "hssd")
+
+
+def test_cli_verbs(tmp_path, monkeypatch, capsys):
+    cache = tmp_path / "cache"
+    write_store_blob(cache, ABC_SHA1, b"abc")
+    settings = index_config(tmp_path, [publish(tmp_path / "site", search_index())])
+    monkeypatch.setattr(conta, "config_from_environment", lambda: settings)
+    assert conta.main(["download", ABC_SHA1]) == 0
+    assert capsys.readouterr().out == f"{cache / ABC_SHA1}\n"
+    assert conta.main(["search", "procthor", "train-1"]) == 0
+    assert capsys.readouterr().out == f"{ABC_SHA1}\t3 B\tdatasets/ProcTHOR-Train-1.glb\n{EMPTY_SHA1}\t0 B\tdatasets/ProcTHOR-Train-10.glb\n"
+    assert conta.main(["search", "kitchen"]) == 0
+    assert capsys.readouterr().out == f"{HELLO_SHA1}\t1.50 KiB\tscenes/HSSD/kitchen?v2.glb\n"
+    assert conta.main(["search", "--scope", "hashes", "procthor"]) == 1
+    assert "no matches" in capsys.readouterr().err
+    assert conta.main([ABC_SHA1]) == 1
+    assert 'blobs are resolved with "conta download <sha1>"' in capsys.readouterr().err
+    assert conta.main([]) == 1
+    assert "conta search" in capsys.readouterr().err
+    assert conta.main(["--help"]) == 0
+    assert "conta download" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        conta.main(["download"])
+
+
+def test_cpp_cli_requires_a_verb(tmp_path):
+    cli = conta_cli()
+    environment = cli_environment(tmp_path / "cache")
+    bare = subprocess.run([str(cli), ABC_SHA1], capture_output=True, text=True, env=environment)
+    assert bare.returncode == 1 and 'blobs are resolved with "conta download <sha1>"' in bare.stderr
+    search = subprocess.run([str(cli), "search", "procthor"], capture_output=True, text=True, env=environment)
+    assert search.returncode == 1 and "part of the Python conta package" in search.stderr
+    assert subprocess.run([str(cli), "--help"], capture_output=True, text=True, env=environment).returncode == 0

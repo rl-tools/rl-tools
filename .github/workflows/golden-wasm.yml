@@ -33,7 +33,7 @@ jobs:
           cmake --build "$GOLDEN_BUILD" -j5
       - name: Render reference outputs
         run: |
-          c++ -std=c++17 -O2 -DCONTA_ENABLE_ZLIB -I"$GOLDEN_SOURCE/include" "$GOLDEN_SOURCE/src/conta/cli.cpp" -lz -o "$RUNNER_TEMP/conta"
+          c++ -std=c++17 -O2 -pthread -DCONTA_ENABLE_ZLIB -I"$GOLDEN_SOURCE/include" "$GOLDEN_SOURCE/src/conta/cli.cpp" -lz -o "$RUNNER_TEMP/conta"
           mkdir -p "$RUNNER_TEMP/reference"
           cp "$GOLDEN_BUILD/generate_golden.wasm" "$RUNNER_TEMP/reference/"
           CONTA="$RUNNER_TEMP/conta" "$GOLDEN_BUILD/generate_goldens" --dump-dir "$RUNNER_TEMP/reference/dump"

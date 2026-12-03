@@ -17,7 +17,7 @@ case "$1" in
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
 esac
 
-scene=${SCENE:-$("$conta" '@RL_TOOLS_GOLDEN_SCENE@')}
+scene=${SCENE:-$("$conta" download '@RL_TOOLS_GOLDEN_SCENE@')}
 mkdir -p "$2"
 
 "$wasmtime" run \
