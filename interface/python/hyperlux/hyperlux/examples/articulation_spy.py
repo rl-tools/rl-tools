@@ -1,7 +1,7 @@
-"""Run `ipython -i -m hyperlux.examples.articulation_spy`, then edit the mechanism:
+"""Run `ipython -i -m hyperlux.examples.articulation_spy`, then edit the mechanism inside the ProcTHOR house:
 
 renderer.set_pose(placement, hyperlux.Pose(base), coordinates=[0.8, 0.3])
-second = renderer.spawn(0, handle, hyperlux.Pose(hyperlux.make_transform(position=(2, 0, 1))))
+second = renderer.spawn(0, handle, hyperlux.Pose(hyperlux.make_transform(position=(-2.97, -4.42, 2.3))))
 renderer.despawn(second)
 spy.close()
 """
@@ -16,14 +16,12 @@ asset.set_joint(hinge, "revolute", axis=(1, 0, 0), coordinate=0)
 asset.set_joint(block, "prismatic", axis=(0, 1, 0), coordinate=1)
 pool = hyperlux.AssetPool()
 handle = pool.add_assembly(asset)
-scene = hyperlux.Scene()
-scene.set_environment(background=(0.035, 0.045, 0.06))
-scene.add_light(hyperlux.SceneLight.directional(direction=(-1, 0.5, 1), color=(1, 1, 1)))
+scene = hyperlux.load_scene(hyperlux.datasets.procthor.Train200()["ProcTHOR-Train-1"].reference, fidelity="veryhigh")
 renderer = hyperlux.HyperLux(width=256, height=256, spy_width=1920, spy_height=1080, fidelity="veryhigh", num_probes=0,
                            num_overlays=1, max_overlay_instances=8, max_overlays_per_camera=1)
 renderer.init(scene, asset_pool=pool)
-base = hyperlux.make_transform(position=(2, 0, 0))
+base = hyperlux.make_transform(position=(-2.97, -4.42, 1.3))
 placement = renderer.spawn(0, handle, hyperlux.Pose(base))
 renderer.attach(0, 0)
-renderer.set_cameras(renderer.camera(position=(0, 0, 0), look_at=(1, 0, 0))[None])
+renderer.set_cameras(renderer.camera(position=(-0.97, -4.42, 1.3), look_at=(-1.97, -4.42, 1.3))[None])
 spy = renderer.spy(interactive=True)
