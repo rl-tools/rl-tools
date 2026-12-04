@@ -2,6 +2,15 @@
 
 renderer.set_pose(mechanism_handle, hyperlux.Pose(base), coordinates=[0.8, 0.3])
 second = renderer.spawn(0, mechanism_asset, hyperlux.Pose(hyperlux.make_transform(position=(-2.97, -4.42, 2.3))))
+
+import time, math
+for i in range(1000):
+    renderer.set_pose(mechanism_handle, hyperlux.Pose(base), coordinates=[math.sin(i/200*math.pi)*0.5, math.sin(i/200*math.pi)*0.5-0.5])
+    renderer.update()
+    if not spy.update():
+        break
+    time.sleep(0.01)
+
 renderer.despawn(second)
 spy.close()
 """
