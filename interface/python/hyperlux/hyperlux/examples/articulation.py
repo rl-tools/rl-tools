@@ -19,13 +19,13 @@ def rectangle(half_y, half_z, color):
 
 def main():
     identity = hyperlux.make_transform()
-    asset = hyperlux.ObjectAssembly()
-    hinge = asset.add_part(rectangle(0.8, 0.08, (1, 0.2, 0)), identity)
-    block = asset.add_part(rectangle(0.15, 0.15, (0, 0.8, 1)), hyperlux.make_transform(position=(0, 0.5, 0)), parent=hinge)
-    asset.set_joint(hinge, "revolute", axis=(1, 0, 0), coordinate=0)
-    asset.set_joint(block, "prismatic", axis=(0, 1, 0), coordinate=1)
+    mechanism = hyperlux.ObjectAssembly()
+    hinge = mechanism.add_part(rectangle(0.8, 0.08, (1, 0.2, 0)), identity)
+    block = mechanism.add_part(rectangle(0.15, 0.15, (0, 0.8, 1)), hyperlux.make_transform(position=(0, 0.5, 0)), parent=hinge)
+    mechanism.set_joint(hinge, "revolute", axis=(1, 0, 0), coordinate=0)
+    mechanism.set_joint(block, "prismatic", axis=(0, 1, 0), coordinate=1)
     pool = hyperlux.AssetPool()
-    handle = pool.add_assembly(asset)
+    mechanism_asset = pool.add_assembly(mechanism)
     scene = hyperlux.Scene()
     scene.add_object(rectangle(10, 10, (0.1, 0.1, 0.1)), hyperlux.make_transform(position=(8, 0, 0)))
     renderer = hyperlux.HyperLux(width=128, height=128, fidelity="low", cameras=(CameraSpec("front", (RGB("rgba8"),)),),
@@ -35,14 +35,14 @@ def main():
     renderer.init(scene, asset_pool=pool)
     renderer.attach(0, 0)
     base = hyperlux.make_transform(position=(3, 0, 0))
-    placement = renderer.spawn(0, handle, hyperlux.Pose(base))
+    mechanism_handle = renderer.spawn(0, mechanism_asset, hyperlux.Pose(base))
     renderer.set_cameras(renderer.camera(position=(0, 0, 0), look_at=(1, 0, 0))[None])
     frames = []
     for frame in range(90):
         time_open, time_close = frame / 30, (frame + 0.75) / 30
         coordinates_open = [12 * time_open, 0.3 * np.sin(4 * time_open)]
         coordinates_close = [12 * time_close, 0.3 * np.sin(4 * time_close)]
-        renderer.set_pose(placement, hyperlux.Pose(base), hyperlux.Pose(base), coordinates=coordinates_open, coordinates_close=coordinates_close)
+        renderer.set_pose(mechanism_handle, hyperlux.Pose(base), hyperlux.Pose(base), coordinates=coordinates_open, coordinates_close=coordinates_close)
         renderer.update()
         renderer.render()
         frames.append(renderer.outputs[RGB("rgba8")].read()[0, ..., :3])

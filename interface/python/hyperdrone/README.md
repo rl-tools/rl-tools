@@ -421,12 +421,12 @@ Joints, poses, placement batches and the shutter form of `set_pose` are hyperlux
 ```python
 drone = hyperlux.load_assembly(path)
 hyperdrone.articulate(drone)
-asset = pool.add_assembly(drone)
+drone_asset = pool.add_assembly(drone)
 rotorcraft = hyperdrone.Rotorcraft(drone, rotor_positions=rotors, rotor_torque_directions=torques)
 ...
-placement = renderer.spawn(0, asset)
-renderer.set_pose(placement, hyperlux.Pose(body, scale=rotorcraft.scale), coordinates=rotorcraft.coordinates(phases))
-renderer.set_pose(placement, hyperlux.Pose(body_open, scale=rotorcraft.scale), hyperlux.Pose(body_close, scale=rotorcraft.scale),
+drone_handle = renderer.spawn(0, drone_asset)
+renderer.set_pose(drone_handle, hyperlux.Pose(body, scale=rotorcraft.scale), coordinates=rotorcraft.coordinates(phases))
+renderer.set_pose(drone_handle, hyperlux.Pose(body_open, scale=rotorcraft.scale), hyperlux.Pose(body_close, scale=rotorcraft.scale),
                   coordinates=rotorcraft.coordinates(phases_open), coordinates_close=rotorcraft.coordinates(phases_close))
 renderer.update()
 renderer.render()

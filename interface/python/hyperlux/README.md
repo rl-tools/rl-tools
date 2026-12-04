@@ -101,8 +101,8 @@ The optional `renderer.spy(interactive=True)` integration publishes edits after 
 ```
 
 ```python
-renderer.set_pose(placement, hyperlux.Pose(base), coordinates=[0.8, 0.3])
-second = renderer.spawn(0, handle, hyperlux.Pose(hyperlux.make_transform(position=(2, 0, 1))))
+renderer.set_pose(mechanism_handle, hyperlux.Pose(base), coordinates=[0.8, 0.3])
+second = renderer.spawn(0, mechanism_asset, hyperlux.Pose(hyperlux.make_transform(position=(-2.97, -4.42, 2.3))))
 renderer.despawn(second)
 spy.close()
 ```
@@ -194,10 +194,10 @@ Every part of an `ObjectAssembly` moves relative to its parent part (`add_part(o
 A placement's rigid state is a `hyperlux.Pose(base, scale=1.0)`: a `(3, 4)` base and a uniform scale applied after it; the asset's joint coordinates (default the rest state) travel beside it as a `spawn` or `set_pose` argument. `spawn(overlay, asset, pose, coordinates=...)` places an asset in both flow instants; `set_pose` is the one way to move it:
 
 ```python
-asset = pool.add_assembly(assembly)
-placement = renderer.spawn(0, asset)
-renderer.set_pose(placement, hyperlux.Pose(body, scale=scale), coordinates=coordinates)
-renderer.set_pose(placement, hyperlux.Pose(body_open, scale=scale), hyperlux.Pose(body_close, scale=scale),
+mechanism_asset = pool.add_assembly(mechanism)
+mechanism_handle = renderer.spawn(0, mechanism_asset)
+renderer.set_pose(mechanism_handle, hyperlux.Pose(body, scale=scale), coordinates=coordinates)
+renderer.set_pose(mechanism_handle, hyperlux.Pose(body_open, scale=scale), hyperlux.Pose(body_close, scale=scale),
                   coordinates=coordinates_open, coordinates_close=coordinates_close)
 renderer.update()
 renderer.render()
