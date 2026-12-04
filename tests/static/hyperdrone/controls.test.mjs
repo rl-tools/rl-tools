@@ -138,7 +138,7 @@ function fixture({defer_mouse_lock = false, search = "", catalog = configuration
             }
             if(name === "demo_datasets"){
                 return JSON.stringify([
-                    {name: "hyperdrone-originals", label: "HyperDrone Originals", scenes: [{name: "warehouse", reference: "warehouse-glb"}]},
+                    {name: "originals", label: "HyperLux Originals", scenes: [{name: "warehouse", reference: "warehouse-glb"}]},
                     {name: "hssd", label: "HSSD", scenes: [{name: "HSSD-Train-123", reference: "train"}, {name: "HSSD-Val-456", reference: "val"}]},
                     {name: "procthor", label: "ProcTHOR", scenes},
                 ]);
@@ -315,14 +315,14 @@ test("a scene-only HSSD link selects its dataset and switching to Originals load
     const f = fixture({search: "?scene=HSSD-Val-456&drone=ARPL&frames=2&seed=9"});
     await f.load();
     assert.deepEqual(f.errors, []);
-    assert.deepEqual(f.element("dataset").options.map(option => option.textContent), ["HyperDrone Originals", "HSSD", "ProcTHOR", "Custom"]);
+    assert.deepEqual(f.element("dataset").options.map(option => option.textContent), ["HyperLux Originals", "HSSD", "ProcTHOR", "Custom"]);
     assert.equal(f.element("dataset").value, "hssd");
     assert.deepEqual(f.element("scene").options.map(option => option.value), ["HSSD-Train-123", "HSSD-Val-456"]);
     assert.equal(f.element("scene").value, "HSSD-Val-456");
-    f.element("dataset").value = "hyperdrone-originals";
+    f.element("dataset").value = "originals";
     send(f.element("dataset"), "change");
     const params = new URLSearchParams(f.window.location.search);
-    assert.deepEqual(Object.fromEntries(params), {dataset: "hyperdrone-originals", drone: "ARPL", frames: "2", seed: "9"});
+    assert.deepEqual(Object.fromEntries(params), {dataset: "originals", drone: "ARPL", frames: "2", seed: "9"});
     const originals = fixture({search: params.toString()});
     await originals.load();
     assert.deepEqual(originals.errors, []);

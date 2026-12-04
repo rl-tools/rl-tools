@@ -38,8 +38,9 @@ SURFACE = {
         "verbosity",
     ],
     "hyperlux.camera": ["CameraSpec", "RGB", "Depth", "Segmentation", "Normals", "Flow", "FlowStatus", "Probes", "OutputDescriptor"],
-    "hyperlux.datasets": ["hssd", "procthor"],
+    "hyperlux.datasets": ["hssd", "originals", "procthor"],
     "hyperlux.datasets.hssd": ["Train125", "Val43"],
+    "hyperlux.datasets.originals": ["Dataset"],
     "hyperlux.datasets.procthor": ["Train200"],
 }
 

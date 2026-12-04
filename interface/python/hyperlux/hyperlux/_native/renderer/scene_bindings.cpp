@@ -16,6 +16,7 @@
 #include <rl_tools/hyperlux/datasets/glb/operations_cpu.h>
 #include <rl_tools/hyperlux/datasets/procthor/catalog.h>
 #include <rl_tools/hyperlux/datasets/hssd/catalog.h>
+#include <rl_tools/hyperlux/datasets/originals/catalog.h>
 #include <rl_tools/hyperlux/datasets/annotations/free_space.h>
 #include <rl_tools/hyperlux/datasets/annotations/cache.h>
 
@@ -243,6 +244,8 @@ static void register_dataset_bindings(nb::module_& m){
     auto hssd = m.def_submodule("hssd");
     register_catalog_bindings<rlt::hyperlux::datasets::hssd::Train125>(hssd, "Train125");
     register_catalog_bindings<rlt::hyperlux::datasets::hssd::Val43>(hssd, "Val43");
+    auto originals = m.def_submodule("originals");
+    register_catalog_bindings<rlt::hyperlux::datasets::originals::Dataset>(originals, "Dataset");
 }
 
 NB_MODULE(hyperlux_core, m){

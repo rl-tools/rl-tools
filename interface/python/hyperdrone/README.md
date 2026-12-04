@@ -361,7 +361,7 @@ With the spy dependencies installed, run `HYPERDRONE_TEST_SPY=1 xvfb-run -a .ven
 
 `tests/test_architecture.py` enforces the import DAG (dynamics never imports the environment); `tests/test_versions.py` checks the hyperlux pin against both package versions; `interface/python/scripts/test_sdist.sh` is the self-containment rot guard of the package pair.
 
-`hyperlux.datasets.procthor.Train200()`, `hyperlux.datasets.hssd.Train125()` and `hyperlux.datasets.hssd.Val43()` list the header-pinned scene catalogs (see the hyperlux README); `dataset.references[:4]` is a valid `scenes` argument.
+`hyperlux.datasets.procthor.Train200()`, `hyperlux.datasets.hssd.Train125()`, `hyperlux.datasets.hssd.Val43()` and `hyperlux.datasets.originals.Dataset()` list the header-pinned scene catalogs (see the hyperlux README); `dataset.references[:4]` is a valid `scenes` argument.
 
 Camera profiles declare immutable output descriptors from `hyperlux.camera`; the hyperlux README lists them with dtypes, shapes and contracts, and `ImageObservation` from `hyperdrone` selects the policy's mounts among them.
 

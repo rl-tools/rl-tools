@@ -4,7 +4,7 @@
 #include <rl_tools/hyperlux/segmentation_cpu.h>
 #include <rl_tools/hyperlux/datasets/procthor/operations_cpu.h>
 #include <rl_tools/hyperlux/datasets/hssd/operations_cpu.h>
-#include <rl_tools/hyperlux/datasets/hyperdrone_originals/operations_cpu.h>
+#include <rl_tools/hyperlux/datasets/originals/operations_cpu.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -350,13 +350,15 @@ namespace {
         EXPECT_EQ(identity(rlt::hyperlux::datasets::hssd::Val43{}), "75581ea7f0a030eafdab0cbb74206bbfd77543f0c88fee9ceb93fb610119ef0c");
     }
 
-    TEST_F(GlbEnvironment, hyperdrone_originals_catalog){
-        using DATASET = rlt::hyperlux::datasets::hyperdrone_originals::Dataset;
+    TEST_F(GlbEnvironment, originals_catalog){
+        using DATASET = rlt::hyperlux::datasets::originals::Dataset;
         DATASET::Corpus corpus{{"discarded"}};
         enumerate(device, DATASET{}, corpus);
-        ASSERT_EQ(corpus.references.size(), 1u);
-        EXPECT_STREQ(DATASET::SCENES[0].id, "warehouse");
+        ASSERT_EQ(corpus.references.size(), 2u);
+        EXPECT_STREQ(DATASET::SCENES[0].id, "Warehouse");
         EXPECT_EQ(corpus.references[0], "conta:77d055df9fe567fd73201bd925647a65851b0642");
+        EXPECT_STREQ(DATASET::SCENES[1].id, "Forest");
+        EXPECT_EQ(corpus.references[1], "conta:edc4844529111a92755b95b3d845d61bb1faa04c");
     }
 
     TEST_F(GlbEnvironment, glb_catalog_loaders_forward_roots_mode){
@@ -370,7 +372,7 @@ namespace {
         };
         expect_roots(rlt::hyperlux::datasets::hssd::Train125{});
         expect_roots(rlt::hyperlux::datasets::hssd::Val43{});
-        expect_roots(rlt::hyperlux::datasets::hyperdrone_originals::Dataset{});
+        expect_roots(rlt::hyperlux::datasets::originals::Dataset{});
     }
 
     TEST_F(GlbEnvironment, hssd_catalog_scene_carries_labels){

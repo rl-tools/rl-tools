@@ -3,7 +3,7 @@
 #include <rl_tools/rl/environments/hyperdrone/operations_cpu.h>
 #include <rl_tools/rl/environments/hyperdrone/controllers/raptor/operations_cpu.h>
 #include <rl_tools/hyperlux/datasets/hssd/catalog.h>
-#include <rl_tools/hyperlux/datasets/hyperdrone_originals/catalog.h>
+#include <rl_tools/hyperlux/datasets/originals/catalog.h>
 #include <rl_tools/hyperlux/datasets/procthor/catalog.h>
 
 #include <emscripten.h>
@@ -432,7 +432,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE const char* demo_datasets() {
     static const std::string catalog = [] {
         using namespace rl_tools::hyperlux::datasets;
         auto datasets = nlohmann::json::array({
-            {{"name", hyperdrone_originals::Dataset::NAME}, {"label", "HyperDrone Originals"}},
+            {{"name", originals::Dataset::NAME}, {"label", "HyperLux Originals"}},
             {{"name", "hssd"}, {"label", "HSSD"}},
             {{"name", "procthor"}, {"label", "ProcTHOR"}},
         });
@@ -441,7 +441,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE const char* demo_datasets() {
                 dataset["scenes"].push_back({{"name", prefix + scene.id}, {"reference", scene.reference}});
             }
         };
-        append(datasets[0], hyperdrone_originals::Dataset::SCENES);
+        append(datasets[0], originals::Dataset::SCENES);
         append(datasets[1], hssd::Train125::SCENES, "HSSD-Train-");
         append(datasets[1], hssd::Val43::SCENES, "HSSD-Val-");
         append(datasets[2], procthor::Train200::SCENES);

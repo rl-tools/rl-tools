@@ -1,21 +1,21 @@
 #include "../../../version.h"
 #include "../../../rl_tools.h"
-#if (defined(RL_TOOLS_DISABLE_INCLUDE_GUARDS) || !defined(RL_TOOLS_HYPERLUX_DATASETS_HYPERDRONE_ORIGINALS_CATALOG_H)) && (RL_TOOLS_USE_THIS_VERSION == 1)
+#if (defined(RL_TOOLS_DISABLE_INCLUDE_GUARDS) || !defined(RL_TOOLS_HYPERLUX_DATASETS_ORIGINALS_CATALOG_H)) && (RL_TOOLS_USE_THIS_VERSION == 1)
 #pragma once
-#define RL_TOOLS_HYPERLUX_DATASETS_HYPERDRONE_ORIGINALS_CATALOG_H
+#define RL_TOOLS_HYPERLUX_DATASETS_ORIGINALS_CATALOG_H
 
 #include "../catalog.h"
 #include "../glb/glb.h"
 #include <cstddef>
 
 RL_TOOLS_NAMESPACE_WRAPPER_START
-namespace rl_tools::hyperlux::datasets::hyperdrone_originals {
+namespace rl_tools::hyperlux::datasets::originals {
     struct Dataset {
         using LOADER = glb::Dataset;
         using Corpus = LOADER::Corpus;
         static constexpr const char* SEGMENTATION_TAXONOMY = "rl-tools-warehouse";
-        static constexpr const char* NAME = "hyperdrone-originals";
-        static constexpr const char* SOURCE = "hyperdrone-originals";
+        static constexpr const char* NAME = "originals";
+        static constexpr const char* SOURCE = "rl-tools/rl-tools";
         static constexpr const char* SPLIT = "";
         static constexpr const char* REPRESENTATION = "glb";
         inline static constexpr SceneReference SCENES[] = {

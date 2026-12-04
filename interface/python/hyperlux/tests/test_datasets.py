@@ -8,6 +8,7 @@ CATALOGS = [
     ("procthor", "Train200", "procthor_train_200", "ai2thor-hab/ProcTHOR", "train", 200, "9115ad15f9d9c9d27b52943fd8d8c273adbe1e1ceafc6f1c79d716dc03c04989"),
     ("hssd", "Train125", "hssd_train_125", "hssd/hssd-hab", "train", 125, "7cd6dbc35e1b4dcad093b72b10a4078b4b658948e517166253e99da57f1c8159"),
     ("hssd", "Val43", "hssd_val_43", "hssd/hssd-hab", "val", 43, "75581ea7f0a030eafdab0cbb74206bbfd77543f0c88fee9ceb93fb610119ef0c"),
+    ("originals", "Dataset", "originals", "rl-tools/rl-tools", "", 2, "e57c6a06265f75bac3b8307043ac377dd091dddf480923379043da264b32b766"),
 ]
 
 
