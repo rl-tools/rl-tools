@@ -432,18 +432,18 @@ extern "C" EMSCRIPTEN_KEEPALIVE const char* demo_datasets() {
     static const std::string catalog = [] {
         using namespace rl_tools::hyperlux::datasets;
         auto datasets = nlohmann::json::array({
-            {{"name", originals::Dataset::NAME}, {"label", "HyperLux Originals"}},
+            {{"name", "originals"}, {"label", "HyperLux Originals"}},
             {{"name", "hssd"}, {"label", "HSSD"}},
             {{"name", "procthor"}, {"label", "ProcTHOR"}},
         });
-        const auto append = [](nlohmann::json& dataset, const auto& scenes, const std::string& prefix = "") {
+        const auto append = [](nlohmann::json& dataset, const auto& scenes) {
             for(const auto& scene : scenes) {
-                dataset["scenes"].push_back({{"name", prefix + scene.id}, {"reference", scene.reference}});
+                dataset["scenes"].push_back({{"name", scene.id}, {"reference", scene.reference}});
             }
         };
         append(datasets[0], originals::Dataset::SCENES);
-        append(datasets[1], hssd::Train125::SCENES, "HSSD-Train-");
-        append(datasets[1], hssd::Val43::SCENES, "HSSD-Val-");
+        append(datasets[1], hssd::Train125::SCENES);
+        append(datasets[1], hssd::Val43::SCENES);
         append(datasets[2], procthor::Train200::SCENES);
         return datasets.dump();
     }();
