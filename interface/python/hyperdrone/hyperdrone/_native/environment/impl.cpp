@@ -139,13 +139,22 @@ namespace HYPERLUX_MODULE_NAME {
         return squared > 0.9999 && squared < 1.0001;
     }
 
+#ifdef RL_TOOLS_HYPERLUX_ENABLE_SPY
+    struct SPY_CONFIG: rlt::rl::environments::hyperdrone::spy::Config<ENV> {
+        struct SPECTATOR_CONFIG: rlt::rl::environments::hyperdrone::spy::Config<ENV>::SPECTATOR_CONFIG {
+            static constexpr TI CAM_WIDTH = HYPERDRONE_ENVIRONMENT_SPY_WIDTH;
+            static constexpr TI CAM_HEIGHT = HYPERDRONE_ENVIRONMENT_SPY_HEIGHT;
+        };
+    };
+#endif
+
     struct Environment::Impl {
         ~Impl();
         DEVICE device{};
         ENV env{};
         RNG rng{};
 #ifdef RL_TOOLS_HYPERLUX_ENABLE_SPY
-        rlt::rl::environments::hyperdrone::Spy<rlt::rl::environments::hyperdrone::spy::Config<ENV>> spy{};
+        rlt::rl::environments::hyperdrone::Spy<SPY_CONFIG> spy{};
         bool spy_open = false;
 #endif
         int device_id = 0;

@@ -161,7 +161,13 @@ namespace HYPERLUX_MODULE_NAME {
         // staging only after one
         size_t host_pose_writes = 0;
 #ifdef RL_TOOLS_HYPERLUX_ENABLE_SPY
-        rrt::Spy<rrt::spy::Config<RENDERER>> spy{};
+        struct SPY_CONFIG: rrt::spy::Config<RENDERER> {
+            struct SPECTATOR_CONFIG: rrt::spy::SpectatorConfig<typename SPEC::CONFIG> {
+                static constexpr TI CAM_WIDTH = HYPERLUX_SPY_WIDTH;
+                static constexpr TI CAM_HEIGHT = HYPERLUX_SPY_HEIGHT;
+            };
+        };
+        rrt::Spy<SPY_CONFIG> spy{};
         const rrt::Scene* spy_scene = nullptr;
         rrt::AssetPool empty_pool;
         const rrt::AssetPool* spy_pool = nullptr;

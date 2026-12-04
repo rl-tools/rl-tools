@@ -22,13 +22,15 @@ class Config:
     max_overlay_instances: int = 0
     max_overlays_per_camera: int = 0
     dynamic_motion_blur: bool = False
+    spy_width: int = 640
+    spy_height: int = 480
 
     def __post_init__(self):
         if isinstance(self.fidelity, str):
             object.__setattr__(self, "fidelity", self.fidelity.lower())
         object.__setattr__(self, "dynamic_motion_blur", bool(self.dynamic_motion_blur))
         object.__setattr__(self, "cameras", validate_cameras(self.cameras))
-        for name in ("width", "height", "batch_size", "motion_blur_samples", "anti_aliasing_grid"):
+        for name in ("width", "height", "batch_size", "motion_blur_samples", "anti_aliasing_grid", "spy_width", "spy_height"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -81,4 +83,6 @@ class Config:
             "HYPERLUX_MAX_OVERLAY_INSTANCES": self.max_overlay_instances,
             "HYPERLUX_MAX_OVERLAYS_PER_CAMERA": self.max_overlays_per_camera,
             "HYPERLUX_DYNAMIC_MB": 1 if self.dynamic_motion_blur else 0,
+            "HYPERLUX_SPY_WIDTH": self.spy_width,
+            "HYPERLUX_SPY_HEIGHT": self.spy_height,
         }

@@ -147,7 +147,17 @@ env.rotate_scene()                 # deterministic scene rotation; reset all ins
 env.observation_layout             # named blocks: which channels/values mean what
 ```
 
-A `HyperDrone` holds `num_worlds` Worlds; each World shows one active scene to its `instances_per_world` instances, and each instance flies `num_agents` agents. Instance tensors are World-major, so `env.total_instances == num_worlds * instances_per_world`.
+```text
+HyperDrone                    num_worlds Worlds sharing the asset library and the drone table
+└─ World (HyperLux renderer)  one active scene and its renderer, shown to instances_per_world groups.
+   └─ Group (instance)        an isolated episode: scene placement, shutter, reset, reward, termination
+      ├─ Dynamic object       an overlay entity: task entities (e.g. the moving gate), the agents' drones when self-visible
+      │  └─ Articulated part  an ObjectAssembly part on a fixed, revolute or prismatic joint (e.g. a spinning prop)
+      └─ Agent                one of num_agents drones, flying a drone-table entry (dynamics, IMU, body)
+         └─ Camera            one cameras= mount (pose, fov, outputs) on each of agents [0, num_camera_agents)
+```
+
+Instance tensors are World-major, so `env.total_instances == num_worlds * instances_per_world`.
 
 `reset(mask)` samples parameters and states immediately. `observe()` renders as needed,
 and each observation is acquired at most once per simulation step. Frame history advances once per simulation step, and repeated reads reuse that step's frame; skipped reads do not stretch camera exposure beyond `shutter_fraction * dt`. The training loop owns episode counters and
@@ -266,7 +276,7 @@ with env.spy() as spy:
 env.close()
 ```
 
-Click a camera tile to select its member, instance, agent and camera, then click the spectator for mouse look. WASD moves, Q/E moves down/up, Shift accelerates, and Esc releases the mouse; the spectator pose is retained for each world independently. The spectator has its own renderer; camera capture and spectator refresh are capped at 20 Hz, and GUI work at 60 Hz. They still consume GPU bandwidth and rendering capacity. Use `with` or explicitly close the spy on the main thread before environment teardown. The Gymnasium adapter also exposes `env.spy()`; call `update()` after `reset()` or `step()`.
+Click a camera tile to select its member, instance, agent and camera, then click the spectator for mouse look. WASD moves, Q/E moves down/up, Shift accelerates, and Esc releases the mouse; the spectator pose is retained for each world independently. The spectator has its own renderer, sharing the environment's fidelity and anti-aliasing at the `spy_width` × `spy_height` resolution of the `Config` (default 640 × 480); camera capture and spectator refresh are capped at 20 Hz, and GUI work at 60 Hz. They still consume GPU bandwidth and rendering capacity. Use `with` or explicitly close the spy on the main thread before environment teardown. The Gymnasium adapter also exposes `env.spy()`; call `update()` after `reset()` or `step()`.
 
 The optional native dependencies are GLFW and desktop OpenGL (on Ubuntu: `libglfw3-dev`, `libgl1-mesa-dev`); CMake fetches the pinned Dear ImGui release with git. After adding dependencies to an existing build, run `cmake /path/to/cache/environment-<backend>-<tag>`, unset `HYPERLUX_SKIP_BUILD`, and restart Python; constructing the next environment rebuilds its native module. The build directory lives under `HYPERLUX_CACHE_DIR` (default `~/.cache/hyperdrone`); CMake reports `Raytracing spy` availability. Set `RL_TOOLS_HYPERLUX_DISABLE_SPY=ON` to disable both native viewers. Ordinary environments remain usable when these dependencies are absent; `env.spy()` then explains the missing build feature. No display or window is opened until `env.spy()` is called.
 

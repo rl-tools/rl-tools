@@ -61,10 +61,12 @@ class Config:
     dataset: str = "glb"
     control: str = "motor"
     actuation: str = "rotors"
+    spy_width: int = 640
+    spy_height: int = 480
 
     def __post_init__(self):
         validate_control(self.control, self.actuation)
-        for name in ("num_worlds", "instances_per_world", "width", "height", "num_agents", "num_camera_agents"):
+        for name in ("num_worlds", "instances_per_world", "width", "height", "num_agents", "num_camera_agents", "spy_width", "spy_height"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"hyperdrone: {name} must be a positive integer")
         if self.num_camera_agents > self.num_agents:
@@ -106,7 +108,7 @@ class Config:
                 raise ValueError("hyperdrone: task 'visual_inertial_localization' has no CUDA verbs — use device='cpu'")
         if self.spec_header is not None:
             defaults = Config()
-            superseded = [item.name for item in fields(self) if item.name not in ("num_worlds", "spec_header", "device", "dataset") and getattr(self, item.name) != getattr(defaults, item.name)]
+            superseded = [item.name for item in fields(self) if item.name not in ("num_worlds", "spec_header", "device", "dataset", "spy_width", "spy_height") and getattr(self, item.name) != getattr(defaults, item.name)]
             if superseded:
                 raise ValueError(f"hyperdrone: spec_header supersedes {', '.join(superseded)}; leave these fields at their defaults")
             if not os.path.isfile(self.spec_header):
@@ -143,6 +145,8 @@ class Config:
             "HYPERDRONE_ENVIRONMENT_N_AGENTS": self.num_agents,
             "HYPERDRONE_ENVIRONMENT_N_CAMERA_AGENTS": self.num_camera_agents,
             "HYPERDRONE_ENVIRONMENT_DEVICE_CUDA": 1 if self.world_device == "cuda" else 0,
+            "HYPERDRONE_ENVIRONMENT_SPY_WIDTH": self.spy_width,
+            "HYPERDRONE_ENVIRONMENT_SPY_HEIGHT": self.spy_height,
         }
         if self.spec_header is not None:
             values["HYPERDRONE_ENVIRONMENT_SPEC_HEADER"] = os.path.abspath(self.spec_header)

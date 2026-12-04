@@ -1100,7 +1100,7 @@ def test_overlay_errors_leave_renderer_usable():
     assert renderer.can_spawn(0, asset)
 
 
-@pytest.mark.parametrize("name", ["width", "height", "batch_size", "motion_blur_samples", "anti_aliasing_grid"])
+@pytest.mark.parametrize("name", ["width", "height", "batch_size", "motion_blur_samples", "anti_aliasing_grid", "spy_width", "spy_height"])
 @pytest.mark.parametrize("value", [0, -1, 1.5, True])
 def test_renderer_dimensions_fail_before_build(name, value):
     options = {"width": 8, "height": 8, name: value}

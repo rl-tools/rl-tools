@@ -54,7 +54,7 @@ def scene_directory(tmp_path_factory):
 CONFIG = Config(num_worlds=1, instances_per_world=2, width=32, height=32, fidelity="low")
 
 
-@pytest.mark.parametrize("name", ["num_worlds", "instances_per_world", "width", "height", "num_agents", "num_camera_agents"])
+@pytest.mark.parametrize("name", ["num_worlds", "instances_per_world", "width", "height", "num_agents", "num_camera_agents", "spy_width", "spy_height"])
 @pytest.mark.parametrize("value", [0, -1, 2.5, True])
 def test_positive_integer_configuration(name, value):
     with pytest.raises(ValueError, match=f"{name} must be a positive integer"):
