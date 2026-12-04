@@ -106,3 +106,4 @@ camera_poses.txt
 # browser IDE artifacts (tools/ide/toolchain superbuild, tools/ide/bundle.sh)
 static/ide/build
 /**/.nfs*
+/**/*.jpg
