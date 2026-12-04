@@ -16,7 +16,7 @@ namespace rl_tools::hyperlux {
             using T = typename RENDERER::SPEC::T;
             using TI = typename RENDERER::SPEC::TI;
             using SPECTATOR_CONFIG = SpectatorConfig<typename RENDERER::SPEC::CONFIG>;
-            static constexpr double REFRESH_INTERVAL = 1.0 / 20.0;
+            static constexpr double REFRESH_INTERVAL = 1.0 / 60.0;
             static constexpr double UI_REFRESH_INTERVAL = 1.0 / 60.0;
             static constexpr T MOVE_SPEED = 3;
         };

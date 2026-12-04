@@ -18,6 +18,7 @@ pool = hyperlux.AssetPool()
 handle = pool.add_assembly(asset)
 scene = hyperlux.Scene()
 scene.set_environment(background=(0.035, 0.045, 0.06))
+scene.add_light(hyperlux.SceneLight.directional(direction=(-1, 0.5, 1), color=(1, 1, 1)))
 renderer = hyperlux.HyperLux(width=256, height=256, spy_width=1920, spy_height=1080, fidelity="veryhigh", num_probes=0,
                            num_overlays=1, max_overlay_instances=8, max_overlays_per_camera=1)
 renderer.init(scene, asset_pool=pool)

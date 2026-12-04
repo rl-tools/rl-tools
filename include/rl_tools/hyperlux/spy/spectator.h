@@ -20,8 +20,6 @@ namespace rl_tools::hyperlux::spy {
     struct SpectatorConfig: hyperlux::config::Default<typename SOURCE_CONFIG::T, typename SOURCE_CONFIG::TI> {
         using TI = typename SOURCE_CONFIG::TI;
         using SHADING = typename SOURCE_CONFIG::SHADING;
-        static constexpr bool ENABLE_ANTI_ALIASING = SOURCE_CONFIG::ENABLE_ANTI_ALIASING;
-        static constexpr TI ANTI_ALIASING_GRID_SIZE = SOURCE_CONFIG::ANTI_ALIASING_GRID_SIZE;
         static constexpr TI CAM_WIDTH = 640;
         static constexpr TI CAM_HEIGHT = 480;
         static constexpr TI NUM_CAMERAS = 1;
