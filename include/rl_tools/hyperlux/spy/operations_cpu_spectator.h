@@ -124,7 +124,9 @@ namespace rl_tools {
                     current_scene = job.scene;
                     current_pool = job.pool;
                 }
+                const double render_start = spy_time();
                 render_spy_spectator(buffer.device, buffer, job, result);
+                result.render_time = spy_time() - render_start;
                 result.view = job.view;
                 result.scene_version = job.scene_version;
                 result.captured_at = job.captured_at;
@@ -193,6 +195,26 @@ namespace rl_tools {
         std::swap(result, spectator.result);
         spectator.ready = false;
         return true;
+    }
+
+    template <typename DEVICE>
+    void add(DEVICE&, hyperlux::spy::FrameRate& frame_rate, const hyperlux::spy::SpectatorImage& image) {
+        frame_rate.window_frames++;
+        frame_rate.window_render_time += image.render_time;
+    }
+
+    template <typename DEVICE>
+    void update(DEVICE&, hyperlux::spy::FrameRate& frame_rate, double now) {
+        constexpr double WINDOW = 1;
+        const double elapsed = now - frame_rate.window_start;
+        if(elapsed < WINDOW) {
+            return;
+        }
+        frame_rate.rate = frame_rate.window_start > 0 ? frame_rate.window_frames / elapsed : 0;
+        frame_rate.render_rate = frame_rate.window_render_time > 0 ? frame_rate.window_frames / frame_rate.window_render_time : 0;
+        frame_rate.window_start = now;
+        frame_rate.window_frames = 0;
+        frame_rate.window_render_time = 0;
     }
 
     template <typename DEVICE, typename CONFIG>

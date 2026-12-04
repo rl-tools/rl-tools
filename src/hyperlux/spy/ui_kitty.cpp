@@ -97,6 +97,15 @@ namespace rl_tools::hyperlux::spy::ui::kitty {
             return buffer;
         }
 
+        std::string frame_rate(double rate, double render_rate) {
+            if (rate <= 0) {
+                return {};
+            }
+            char buffer[64];
+            std::snprintf(buffer, sizeof(buffer), "  |  %.0f fps capped, %.0f fps theoretical", rate, render_rate);
+            return buffer;
+        }
+
         void show_line(Window* window, unsigned int row, const std::string& line) {
             if (window->lines[row] != line) {
                 window->lines[row] = line;
@@ -133,7 +142,7 @@ namespace rl_tools::hyperlux::spy::ui::kitty {
         return window.release();
     }
 
-    Input update(Window* window, double atlas_age, double spectator_age, const char* status) {
+    Input update(Window* window, double atlas_age, double spectator_age, double spectator_rate, double spectator_render_rate, const char* status) {
         auto& device = window->device;
         auto& terminal = window->terminal;
         poll(device, terminal, 0);
@@ -219,7 +228,7 @@ namespace rl_tools::hyperlux::spy::ui::kitty {
             window->spectator_pending = false;
         }
         show_line(window, 0, window->labels.empty() ? window->title : frame_age("Cameras", atlas_age) + "  |  " + window->labels[window->selected] + "  |  click a camera to select it");
-        show_line(window, 1, frame_age("Spectator", spectator_age) + "  |  drag: look  |  WASD: move  |  Q/E: down/up  |  Shift: faster  |  R: reset camera  |  Esc: close" + (status != nullptr && status[0] != '\0' ? std::string("  |  ") + status : std::string()));
+        show_line(window, 1, frame_age("Spectator", spectator_age) + frame_rate(spectator_rate, spectator_render_rate) + "  |  drag: look  |  WASD: move  |  Q/E: down/up  |  Shift: faster  |  R: reset camera  |  Esc: close" + (status != nullptr && status[0] != '\0' ? std::string("  |  ") + status : std::string()));
         flush(window);
         return input;
     }

@@ -155,7 +155,7 @@ namespace rl_tools::hyperlux::spy::ui::glfw {
             }
         }
 
-        void draw(Window* window, Input& input, double atlas_age, double spectator_age, const char* status) {
+        void draw(Window* window, Input& input, double atlas_age, double spectator_age, double spectator_rate, double spectator_render_rate, const char* status) {
             const auto previous_selection = window->selected;
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
@@ -197,6 +197,10 @@ namespace rl_tools::hyperlux::spy::ui::glfw {
                 spectator_age = -1;
             }
             frame_age("Spectator", spectator_age);
+            if(spectator_rate > 0) {
+                ImGui::SameLine();
+                ImGui::Text("| %.0f fps capped, %.0f fps theoretical", spectator_rate, spectator_render_rate);
+            }
             input.reset_camera = ImGui::Button(window->labels.empty() ? "Reset camera" : "Start from selected camera") && !window->mouse_captured;
             ImGui::TextUnformatted("Click view: mouse look | WASD: move | Q/E: down/up | Shift: faster | Esc: release");
             if(status != nullptr && status[0] != '\0') {
@@ -293,7 +297,7 @@ namespace rl_tools::hyperlux::spy::ui::glfw {
         return window.release();
     }
 
-    Input update(Window* window, double atlas_age, double spectator_age, const char* status) {
+    Input update(Window* window, double atlas_age, double spectator_age, double spectator_rate, double spectator_render_rate, const char* status) {
         glfwPollEvents();
         ContextScope context(window, false);
         Input input;
@@ -320,7 +324,7 @@ namespace rl_tools::hyperlux::spy::ui::glfw {
             input.up = speed * ((glfwGetKey(window->handle, GLFW_KEY_E) == GLFW_PRESS) - (glfwGetKey(window->handle, GLFW_KEY_Q) == GLFW_PRESS));
         }
         ContextScope graphics(window);
-        draw(window, input, atlas_age, spectator_age, status);
+        draw(window, input, atlas_age, spectator_age, spectator_rate, spectator_render_rate, status);
         input.camera = window->selected;
         return input;
     }

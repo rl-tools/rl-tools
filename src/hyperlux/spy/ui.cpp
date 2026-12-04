@@ -63,8 +63,8 @@ namespace rl_tools::hyperlux::spy::ui {
         return window.release();
     }
 
-    Input update(Window* window, double atlas_age, double spectator_age, const char* status) {
-        return dispatch(window, [&](auto* frontend) { return update(frontend, atlas_age, spectator_age, status); });
+    Input update(Window* window, double atlas_age, double spectator_age, double spectator_rate, double spectator_render_rate, const char* status) {
+        return dispatch(window, [&](auto* frontend) { return update(frontend, atlas_age, spectator_age, spectator_rate, spectator_render_rate, status); });
     }
 
     void upload_atlas(Window* window, const std::uint32_t* pixels) {

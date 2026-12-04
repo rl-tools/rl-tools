@@ -37,6 +37,7 @@ namespace rl_tools::hyperlux {
             hyperlux::SceneMetadata<typename CONFIG::T> metadata;
             Buffer<CONFIG> buffer;
             Spectator<typename CONFIG::SPECTATOR_CONFIG> spectator;
+            FrameRate frame_rate;
             typename CONFIG::T position[3] = {};
             typename CONFIG::T yaw = 0;
             typename CONFIG::T pitch = 0;

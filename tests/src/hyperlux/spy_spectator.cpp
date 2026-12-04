@@ -157,6 +157,7 @@ namespace {
             EXPECT_EQ(result.view, request.view);
             EXPECT_EQ(result.scene_version, request.scene_version);
             EXPECT_DOUBLE_EQ(result.captured_at, request.captured_at);
+            EXPECT_GT(result.render_time, 0);
             EXPECT_EQ(result.pixels.size(), Config::CAM_WIDTH * Config::CAM_HEIGHT);
             EXPECT_FALSE(poll_spy_spectator(device, spectator, result));
             stop_spy_spectator(device, spectator);
@@ -167,6 +168,25 @@ namespace {
         submit_job(job());
         stop_spy_spectator(device, spectator);
         EXPECT_FALSE(poll_spy_spectator(device, spectator, result));
+    }
+
+    TEST(HyperLuxSpyFrameRate, DisplayedAndRenderRatesPerWindow) {
+        devices::DefaultCPU device;
+        spy::FrameRate frame_rate;
+        spy::SpectatorImage image;
+        image.render_time = 1.0 / 256;
+        update(device, frame_rate, 10);
+        for(size_t frame = 0; frame < 30; frame++) {
+            add(device, frame_rate, image);
+        }
+        update(device, frame_rate, 10.5);
+        EXPECT_EQ(frame_rate.rate, 0);
+        update(device, frame_rate, 11.5);
+        EXPECT_DOUBLE_EQ(frame_rate.rate, 20);
+        EXPECT_DOUBLE_EQ(frame_rate.render_rate, 256);
+        update(device, frame_rate, 12.5);
+        EXPECT_EQ(frame_rate.rate, 0);
+        EXPECT_EQ(frame_rate.render_rate, 0);
     }
 
     TEST_F(HyperLuxSpySpectator, WorkerErrorPropagatesAndCanRestart) {

@@ -177,7 +177,7 @@ namespace rl_tools {
         if(state.views[state.selected_camera / WORLD::N_VIEWS].scene_version != environment.worlds[member].scene_version) {
             state.spectator_captured_at = 0;
         }
-        const auto input = ui::update(state.window, current ? now - frame.captured_at : -1, state.spectator_captured_at > 0 ? now - state.spectator_captured_at : -1, current ? "" : "Waiting for an observed RGB frame");
+        const auto input = ui::update(state.window, current ? now - frame.captured_at : -1, state.spectator_captured_at > 0 ? now - state.spectator_captured_at : -1, state.frame_rate.rate, state.frame_rate.render_rate, current ? "" : "Waiting for an observed RGB frame");
         if(input.closed) {
             free(device, spy);
             return false;
@@ -206,8 +206,10 @@ namespace rl_tools {
             if(image.view == state.selected_camera / WORLD::N_VIEWS && image.scene_version == environment.worlds[selected_member].scene_version) {
                 ui::upload_spectator(state.window, image.pixels.data());
                 state.spectator_captured_at = image.captured_at;
+                add(device, state.frame_rate, image);
             }
         }
+        update(device, state.frame_rate, now);
         if(buffer.pending && poll_spy_capture(device, state, typename CONFIG::BACKEND{})) {
             ui::upload_atlas(state.window, buffer.atlas);
             state.displayed_frames = buffer.frames;

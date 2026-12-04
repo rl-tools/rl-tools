@@ -50,6 +50,15 @@ namespace rl_tools::hyperlux::spy {
         size_t view = 0;
         size_t scene_version = 0;
         double captured_at = 0;
+        double render_time = 0;
+    };
+
+    struct FrameRate {
+        double window_start = 0;
+        double window_render_time = 0;
+        size_t window_frames = 0;
+        double rate = 0;
+        double render_rate = 0;
     };
 
     template <typename T_CONFIG>

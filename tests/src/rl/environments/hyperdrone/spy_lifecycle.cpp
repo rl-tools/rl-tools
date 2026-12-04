@@ -36,7 +36,7 @@ namespace rl_tools::hyperlux::spy::ui {
         return window;
     }
 
-    Input update(Window* window, double atlas_age, double spectator_age, const char*) {
+    Input update(Window* window, double atlas_age, double spectator_age, double, double, const char*) {
         window->atlas_age = atlas_age;
         window->spectator_age = spectator_age;
         return window->input;

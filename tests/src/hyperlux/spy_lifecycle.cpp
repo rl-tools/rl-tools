@@ -31,7 +31,7 @@ namespace rl_tools::hyperlux::spy::ui {
         return window;
     }
 
-    Input update(Window* window, double, double, const char*) {
+    Input update(Window* window, double, double, double, double, const char*) {
         return window->input;
     }
 

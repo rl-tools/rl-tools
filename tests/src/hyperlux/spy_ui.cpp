@@ -25,9 +25,9 @@ namespace {
     namespace ui = rl_tools::hyperlux::spy::ui;
 
     ui::Input frame(ui::Window* window) {
-        ui::update(window, 0.05, 0.05, "GUI integration test");
+        ui::update(window, 0.05, 0.05, 60, 500, "GUI integration test");
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        return ui::update(window, 0.05, 0.05, "GUI integration test");
+        return ui::update(window, 0.05, 0.05, 60, 500, "GUI integration test");
     }
 
 #ifdef RL_TOOLS_SPY_TEST_X11
@@ -169,7 +169,7 @@ TEST(HyperLuxSpyUI, RealWindowUploadsInputAndHostContext) {
     float yaw_delta = 0;
     float pitch_delta = 0;
     for(int i = 0; i < 4; i++) {
-        const auto movement = ui::update(window.get(), 0.05, 0.05, "GUI integration test");
+        const auto movement = ui::update(window.get(), 0.05, 0.05, 60, 500, "GUI integration test");
         yaw_delta += movement.yaw_delta;
         pitch_delta += movement.pitch_delta;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

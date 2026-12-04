@@ -92,6 +92,7 @@ namespace rl_tools::rl::environments::hyperdrone {
             typename CONFIG::ENVIRONMENT* environment = nullptr;
             Buffer<CONFIG> buffer;
             hyperlux::spy::Spectator<typename CONFIG::SPECTATOR_CONFIG> spectator;
+            hyperlux::spy::FrameRate frame_rate;
             std::vector<View<typename CONFIG::T>> views;
             std::array<Frame, CONFIG::ENVIRONMENT::N_WORLDS> displayed_frames{};
             std::thread::id owner;

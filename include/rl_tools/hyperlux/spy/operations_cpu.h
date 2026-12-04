@@ -139,7 +139,7 @@ namespace rl_tools {
         if(now - state.last_update < CONFIG::UI_REFRESH_INTERVAL) {
             return true;
         }
-        const auto input = ui::update(state.window, -1, state.captured_at > 0 ? now - state.captured_at : -1, "");
+        const auto input = ui::update(state.window, -1, state.captured_at > 0 ? now - state.captured_at : -1, state.frame_rate.rate, state.frame_rate.render_rate, "");
         if(input.closed) {
             free(device, spy);
             return false;
@@ -160,7 +160,9 @@ namespace rl_tools {
         if(poll_spy_spectator(device, state.spectator, buffer.image)) {
             ui::upload_spectator(state.window, buffer.image.pixels.data());
             state.captured_at = buffer.image.captured_at;
+            add(device, state.frame_rate, buffer.image);
         }
+        update(device, state.frame_rate, now);
         if(now >= state.next_capture) {
             state.next_capture = now + CONFIG::REFRESH_INTERVAL;
             capture_spy(device, state);
