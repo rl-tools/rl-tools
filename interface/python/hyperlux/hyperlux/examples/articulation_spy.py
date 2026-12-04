@@ -21,7 +21,7 @@ renderer = hyperlux.HyperLux(width=256, height=256, spy_width=1920, spy_height=1
                            num_overlays=1, max_overlay_instances=8, max_overlays_per_camera=1)
 renderer.init(scene, asset_pool=pool)
 base = hyperlux.make_transform(position=(-2.97, -4.42, 1.3))
-mechanism_handle = renderer.spawn(0, mechanism_asset, hyperlux.Pose(base))
-renderer.attach(0, 0)
-renderer.set_cameras(renderer.camera(position=(-0.97, -4.42, 1.3), look_at=(-1.97, -4.42, 1.3))[None])
+mechanism_handle = renderer.spawn(0, mechanism_asset, hyperlux.Pose(base)) # first argument is overlay id
+renderer.attach(0, 0) # attach first camera to first overlay
+renderer.set_cameras([renderer.camera(position=(-0.97, -4.42, 1.3), look_at=(-1.97, -4.42, 1.3))])
 spy = renderer.spy(interactive=True)
