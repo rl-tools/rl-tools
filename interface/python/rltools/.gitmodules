@@ -1,0 +1,3 @@
+[submodule "rltools/external/rl_tool"]
+	path = rltools/external/rl_tools
+	url = https://github.com/rl-tools/rl-tools.git
