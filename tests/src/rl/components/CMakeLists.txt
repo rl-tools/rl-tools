@@ -1,4 +1,6 @@
-
+add_executable(test_rl_components_replay_buffer_copy replay_buffer_copy.cpp)
+target_link_libraries(test_rl_components_replay_buffer_copy PRIVATE RLtools::Core GTest::gtest_main)
+gtest_discover_tests(test_rl_components_replay_buffer_copy)
 
 if(RL_TOOLS_ENABLE_HDF5)
     add_executable(test_rl_components_replay_buffer replay_buffer.cpp)

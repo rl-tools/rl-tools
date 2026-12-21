@@ -87,6 +87,7 @@ namespace rl_tools {
     RL_TOOLS_FUNCTION_PLACEMENT void copy(SOURCE_DEVICE& source_device, TARGET_DEVICE& target_device, rl::components::ReplayBuffer<SOURCE_SPEC>& source, rl::components::ReplayBuffer<TARGET_SPEC>& target) {
         copy(source_device, target_device, source.data, target.data);
         copy(source_device, target_device, source.episode_start, target.episode_start);
+        target.current_episode_start = source.current_episode_start;
         target.full = source.full;
         target.position = source.position;
     }
