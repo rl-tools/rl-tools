@@ -125,18 +125,25 @@ namespace rl_tools{
         void reduce_log_std_gradient_kernel(DEVICE device, Matrix<D_LOG_STD_SPEC> d_action_log_prob_d_action_log_std, Matrix<LOG_STD_SPEC> log_std_gradient, typename LOG_STD_SPEC::TI batch_size, typename LOG_STD_SPEC::TI action_dim, typename LOG_STD_SPEC::TI per_agent_action_dim, typename LOG_STD_SPEC::T entropy_grad){
             using T = typename LOG_STD_SPEC::T;
             using TI = typename DEVICE::index_t;
-            TI action_i = threadIdx.x + blockIdx.x * blockDim.x;
-            if(action_i < per_agent_action_dim){
-                T sum = 0;
-                TI n_agents = action_dim / per_agent_action_dim;
-                for(TI agent_i = 0; agent_i < n_agents; agent_i++){
-                    TI col = agent_i * per_agent_action_dim + action_i;
-                    for(TI batch_i = 0; batch_i < batch_size; batch_i++){
-                        sum += get(d_action_log_prob_d_action_log_std, batch_i, col);
-                    }
+            extern __shared__ char shared_mem_raw[];
+            T* shared_sum = reinterpret_cast<T*>(shared_mem_raw);
+            const TI action_i = blockIdx.x;
+            T sum = 0;
+            for(TI col = action_i; col < action_dim; col += per_agent_action_dim){
+                for(TI batch_i = threadIdx.x; batch_i < batch_size; batch_i += blockDim.x){
+                    sum += get(d_action_log_prob_d_action_log_std, batch_i, col);
                 }
-                sum += entropy_grad;
-                set(log_std_gradient, 0, action_i, get(log_std_gradient, 0, action_i) + sum);
+            }
+            shared_sum[threadIdx.x] = sum;
+            __syncthreads();
+            for(TI s = blockDim.x / 2; s > 0; s >>= 1){
+                if(threadIdx.x < s){
+                    shared_sum[threadIdx.x] += shared_sum[threadIdx.x + s];
+                }
+                __syncthreads();
+            }
+            if(threadIdx.x == 0){
+                set(log_std_gradient, 0, action_i, get(log_std_gradient, 0, action_i) + shared_sum[0] + entropy_grad);
             }
         }
     }
@@ -179,9 +186,8 @@ namespace rl_tools{
         check_status(device);
         if(PPO_SPEC::PARAMETERS::LEARN_ACTION_STD){
             T entropy_grad = -(T)PPO_SPEC::PARAMETERS::ACTION_ENTROPY_COEFFICIENT * (T)N_AGENTS;
-            constexpr TI REDUCE_BLOCKSIZE = 32;
-            constexpr TI REDUCE_N_BLOCKS = RL_TOOLS_DEVICES_CUDA_CEIL(PER_AGENT_ACTION_DIM, REDUCE_BLOCKSIZE);
-            rl::algorithms::ppo::cuda::reduce_log_std_gradient_kernel<<<REDUCE_N_BLOCKS, REDUCE_BLOCKSIZE, 0, device.stream>>>(tag_device, ppo_buffers.d_action_log_prob_d_action_log_std, log_std_grad, (TI)BATCH_SIZE, (TI)ACTION_DIM, (TI)PER_AGENT_ACTION_DIM, entropy_grad);
+            constexpr TI REDUCE_BLOCKSIZE = 256;
+            rl::algorithms::ppo::cuda::reduce_log_std_gradient_kernel<<<PER_AGENT_ACTION_DIM, REDUCE_BLOCKSIZE, REDUCE_BLOCKSIZE * sizeof(T), device.stream>>>(tag_device, ppo_buffers.d_action_log_prob_d_action_log_std, log_std_grad, (TI)BATCH_SIZE, (TI)ACTION_DIM, (TI)PER_AGENT_ACTION_DIM, entropy_grad);
             check_status(device);
         }
     }

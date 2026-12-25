@@ -86,11 +86,10 @@ namespace rl_tools{
             constexpr TI BATCH_SIZE = OUTPUT_SPEC::ROWS;
 
             TI output_pos = blockIdx.x * blockDim.x + threadIdx.x;
-            if(output_pos < OUTPUT_DIM){
+            TI batch_i = blockIdx.y * blockDim.y + threadIdx.y;
+            if(output_pos < OUTPUT_DIM && batch_i < BATCH_SIZE){
                 T bias = get(device, layer.biases.parameters, output_pos);
-                for(TI batch_i = 0; batch_i < BATCH_SIZE; batch_i++){
-                    set(output, batch_i, output_pos, bias);
-                }
+                set(output, batch_i, output_pos, bias);
             }
         }
         template<typename DEV_SPEC, typename SPEC, typename OUTPUT_SPEC, typename rl_tools::utils::typing::enable_if<!DEV_SPEC::TAG, int>::type = 0>
@@ -98,8 +97,11 @@ namespace rl_tools{
             using DEVICE = devices::CUDA<DEV_SPEC>;
             constexpr typename devices::CUDA<DEV_SPEC>::index_t BLOCKSIZE_BIAS = 32;
             constexpr typename devices::CUDA<DEV_SPEC>::index_t N_BLOCKS_BIAS = RL_TOOLS_DEVICES_CUDA_CEIL(SPEC::OUTPUT_DIM, BLOCKSIZE_BIAS);
-            dim3 bias_grid(N_BLOCKS_BIAS);
-            dim3 bias_block(BLOCKSIZE_BIAS);
+            constexpr typename devices::CUDA<DEV_SPEC>::index_t BLOCKSIZE_BATCH = 32;
+            constexpr typename devices::CUDA<DEV_SPEC>::index_t N_BLOCKS_BATCH = RL_TOOLS_DEVICES_CUDA_CEIL(OUTPUT_SPEC::ROWS, BLOCKSIZE_BATCH);
+            static_assert(N_BLOCKS_BATCH <= 65535, "CUDA launches at most 65535 blocks in y: the batch is too large for this block size");
+            dim3 bias_grid(N_BLOCKS_BIAS, N_BLOCKS_BATCH);
+            dim3 bias_block(BLOCKSIZE_BIAS, BLOCKSIZE_BATCH);
             devices::cuda::TAG<DEVICE, true> tag_device{};
             nn::dense::kernels::set_biases_kernel<<<bias_grid, bias_block, 0, device.stream>>>(tag_device, layer, output);
             check_status(device);
@@ -130,6 +132,7 @@ namespace rl_tools{
             constexpr typename devices::CUDA<DEV_SPEC>::index_t BLOCKSIZE_ACTIVATION_OUTPUT = 32;
             constexpr typename devices::CUDA<DEV_SPEC>::index_t N_BLOCKS_ACTIVATION_BATCH = RL_TOOLS_DEVICES_CUDA_CEIL(BATCH_SIZE, BLOCKSIZE_ACTIVATION_BATCH);
             constexpr typename devices::CUDA<DEV_SPEC>::index_t N_BLOCKS_ACTIVATION_OUTPUT = RL_TOOLS_DEVICES_CUDA_CEIL(SPEC::OUTPUT_DIM, BLOCKSIZE_ACTIVATION_OUTPUT);
+            static_assert(N_BLOCKS_ACTIVATION_BATCH <= 65535, "CUDA launches at most 65535 blocks in y: the batch is too large for this block size");
             dim3 activation_grid(N_BLOCKS_ACTIVATION_OUTPUT, N_BLOCKS_ACTIVATION_BATCH);
             dim3 activation_block(BLOCKSIZE_ACTIVATION_OUTPUT, BLOCKSIZE_ACTIVATION_BATCH);
             devices::cuda::TAG<DEVICE, true> tag_device{};
@@ -147,13 +150,10 @@ namespace rl_tools{
             constexpr TI BATCH_SIZE = PRE_ACTIVATIONS_SPEC::ROWS;
 
             TI output_i = blockIdx.x * blockDim.x + threadIdx.x;
-            if(output_i < OUTPUT_DIM){
-                T acc = 0;
-                for(TI batch_i = 0; batch_i < BATCH_SIZE; batch_i++){
-                    T d_pre_activation_temp = d_activation_d_x<typename DEV_SPEC::MATH, T, SPEC::ACTIVATION_FUNCTION>(get(pre_activations, batch_i, output_i)) * get(d_output, batch_i, output_i);
-                    set(d_pre_activations, batch_i, output_i, d_pre_activation_temp);
-                    acc += d_pre_activation_temp;
-                }
+            TI batch_i = blockIdx.y * blockDim.y + threadIdx.y;
+            if(output_i < OUTPUT_DIM && batch_i < BATCH_SIZE){
+                T d_pre_activation = d_activation_d_x<typename DEV_SPEC::MATH, T, SPEC::ACTIVATION_FUNCTION>(get(pre_activations, batch_i, output_i)) * get(d_output, batch_i, output_i);
+                set(d_pre_activations, batch_i, output_i, d_pre_activation);
             }
         }
         template<typename DEV_SPEC, typename SPEC, typename PRE_ACTIVATIONS_SPEC, typename D_OUTPUT_SPEC, typename D_PRE_ACTIVATIONS_SPEC, typename rl_tools::utils::typing::enable_if<!DEV_SPEC::TAG, int>::type = 0>
@@ -161,8 +161,11 @@ namespace rl_tools{
             using DEVICE = devices::CUDA<DEV_SPEC>;
             constexpr typename devices::CUDA<DEV_SPEC>::index_t BLOCKSIZE_ACTIVATION_OUTPUT = 32;
             constexpr typename devices::CUDA<DEV_SPEC>::index_t N_BLOCKS_ACTIVATION_OUTPUT = RL_TOOLS_DEVICES_CUDA_CEIL(SPEC::OUTPUT_DIM, BLOCKSIZE_ACTIVATION_OUTPUT);
-            dim3 activation_grid(N_BLOCKS_ACTIVATION_OUTPUT);
-            dim3 activation_block(BLOCKSIZE_ACTIVATION_OUTPUT);
+            constexpr typename devices::CUDA<DEV_SPEC>::index_t BLOCKSIZE_ACTIVATION_BATCH = 32;
+            constexpr typename devices::CUDA<DEV_SPEC>::index_t N_BLOCKS_ACTIVATION_BATCH = RL_TOOLS_DEVICES_CUDA_CEIL(PRE_ACTIVATIONS_SPEC::ROWS, BLOCKSIZE_ACTIVATION_BATCH);
+            static_assert(N_BLOCKS_ACTIVATION_BATCH <= 65535, "CUDA launches at most 65535 blocks in y: the batch is too large for this block size");
+            dim3 activation_grid(N_BLOCKS_ACTIVATION_OUTPUT, N_BLOCKS_ACTIVATION_BATCH);
+            dim3 activation_block(BLOCKSIZE_ACTIVATION_OUTPUT, BLOCKSIZE_ACTIVATION_BATCH);
             devices::cuda::TAG<DEVICE, true> tag_device{};
             nn::dense::kernels::d_activation_kernel<<<activation_grid, activation_block, 0, device.stream>>>(tag_device, layer, pre_activations, d_output, d_pre_activations);
             check_status(device);

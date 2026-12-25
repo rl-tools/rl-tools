@@ -179,3 +179,73 @@ TEST(NN_LAYERS_DENSE_CUDA, BACKWARD) {
     rlt::free(device_cpu, dich); rlt::free(device_cpu, lch);
     rlt::free(device_cpu, rng_cpu); rlt::free(device_cuda, rng_cuda);
 }
+
+template <typename TI, TI BATCH_SIZE>
+using LARGE_BATCH_LAYER = rlt::nn::layers::dense::Layer<rlt::nn::layers::dense::Configuration<TYPE_POLICY, TI, 3, rlt::nn::activation_functions::ActivationFunction::TANH>, GRAD_CAPABILITY, rlt::tensor::Shape<TI, BATCH_SIZE, 4>>;
+
+// CUDA grids are limited to 65535 blocks in y and a kernel that does not launch is only reported in debug builds
+TEST(NN_LAYERS_DENSE_CUDA, LARGE_BATCH) {
+    constexpr TI BATCH_SIZE = 1 << 20;
+    DEVICE_CPU device_cpu;
+    DEVICE_CUDA device_cuda;
+    rlt::init(device_cuda);
+    RNG_CPU rng_cpu;
+    rlt::malloc(device_cpu, rng_cpu);
+    rlt::init(device_cpu, rng_cpu, 0);
+    typename DEVICE_CUDA::SPEC::RANDOM::ENGINE<> rng_cuda;
+    rlt::malloc(device_cuda, rng_cuda);
+    rlt::init(device_cuda, rng_cuda, 0);
+    using LAYER_CPU = LARGE_BATCH_LAYER<TI, BATCH_SIZE>;
+    using LAYER_CUDA = LARGE_BATCH_LAYER<TI_CUDA, BATCH_SIZE>;
+    LAYER_CPU layer_cpu;
+    LAYER_CUDA layer_cuda;
+    typename LAYER_CPU::template Buffer<true> buffer_cpu;
+    typename LAYER_CUDA::template Buffer<true> buffer_cuda;
+    rlt::Tensor<rlt::tensor::Specification<T, TI, typename LAYER_CPU::INPUT_SHAPE>> input_cpu, d_input_cpu, d_input_result;
+    rlt::Tensor<rlt::tensor::Specification<T, TI_CUDA, typename LAYER_CUDA::INPUT_SHAPE>> input_cuda, d_input_cuda;
+    rlt::Tensor<rlt::tensor::Specification<T, TI, typename LAYER_CPU::OUTPUT_SHAPE>> d_output_cpu, output_result;
+    rlt::Tensor<rlt::tensor::Specification<T, TI_CUDA, typename LAYER_CUDA::OUTPUT_SHAPE>> d_output_cuda;
+    rlt::malloc(device_cpu, layer_cpu);
+    rlt::malloc(device_cuda, layer_cuda);
+    rlt::malloc(device_cpu, buffer_cpu);
+    rlt::malloc(device_cuda, buffer_cuda);
+    rlt::malloc(device_cpu, input_cpu);
+    rlt::malloc(device_cpu, d_input_cpu);
+    rlt::malloc(device_cpu, d_input_result);
+    rlt::malloc(device_cuda, input_cuda);
+    rlt::malloc(device_cuda, d_input_cuda);
+    rlt::malloc(device_cpu, d_output_cpu);
+    rlt::malloc(device_cpu, output_result);
+    rlt::malloc(device_cuda, d_output_cuda);
+    rlt::init_weights(device_cpu, layer_cpu, rng_cpu);
+    rlt::set_all(device_cpu, layer_cpu.biases.parameters, (T)0.5);
+    rlt::copy(device_cpu, device_cuda, layer_cpu, layer_cuda);
+    rlt::randn(device_cpu, input_cpu, rng_cpu);
+    rlt::randn(device_cpu, d_output_cpu, rng_cpu);
+    rlt::copy(device_cpu, device_cuda, input_cpu, input_cuda);
+    rlt::copy(device_cpu, device_cuda, d_output_cpu, d_output_cuda);
+    rlt::forward(device_cpu, layer_cpu, input_cpu, buffer_cpu, rng_cpu);
+    rlt::forward(device_cuda, layer_cuda, input_cuda, buffer_cuda, rng_cuda);
+    rlt::copy(device_cuda, device_cpu, rlt::output(device_cuda, layer_cuda), output_result);
+    EXPECT_LT(rlt::abs_diff(device_cpu, rlt::output(device_cpu, layer_cpu), output_result)/decltype(output_result)::SPEC::SIZE, FWD_EPSILON);
+    rlt::backward_input(device_cpu, layer_cpu, d_output_cpu, d_input_cpu, buffer_cpu);
+    auto d_output_view = rlt::matrix_view(device_cuda, d_output_cuda);
+    auto d_input_view = rlt::matrix_view(device_cuda, d_input_cuda);
+    rlt::backward_input(device_cuda, layer_cuda, d_output_view, d_input_view, buffer_cuda);
+    rlt::copy(device_cuda, device_cpu, d_input_cuda, d_input_result);
+    EXPECT_LT(rlt::abs_diff(device_cpu, d_input_cpu, d_input_result)/decltype(d_input_result)::SPEC::SIZE, FWD_EPSILON);
+    rlt::free(device_cpu, layer_cpu);
+    rlt::free(device_cuda, layer_cuda);
+    rlt::free(device_cpu, buffer_cpu);
+    rlt::free(device_cuda, buffer_cuda);
+    rlt::free(device_cpu, input_cpu);
+    rlt::free(device_cpu, d_input_cpu);
+    rlt::free(device_cpu, d_input_result);
+    rlt::free(device_cuda, input_cuda);
+    rlt::free(device_cuda, d_input_cuda);
+    rlt::free(device_cpu, d_output_cpu);
+    rlt::free(device_cpu, output_result);
+    rlt::free(device_cuda, d_output_cuda);
+    rlt::free(device_cpu, rng_cpu);
+    rlt::free(device_cuda, rng_cuda);
+}
